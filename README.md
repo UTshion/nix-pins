@@ -6,6 +6,11 @@ nixpkgs: overlays, custom packages, pinned flake inputs and
 manifest says *why* each divergence exists, so the tool can tell you not only
 "this pin is outdated" but also "this overlay can be deleted now".
 
+> **日本語の概要**: Nix flake が nixpkgs に上乗せしている overlay・自作パッケージ・
+> 固定した flake input・brew-nix の cask を一覧し、更新するためのツールです。
+> 各項目が「なぜ必要か」をマニフェストに書いておくことで、「古くなった」だけでなく
+> 「この overlay はもう消してよい」まで判定します。
+
 ## Why this exists
 
 A config that has accumulated ~25 overlays and pins can't be kept current by
@@ -146,3 +151,7 @@ nix flake lock --override-input nix-pins path:/path/to/nix-pins
 
 Requirements: `nix` (flakes enabled), `git`, network. `gh` is used for the
 GitHub API when available (else `$GITHUB_TOKEN`, else anonymous).
+
+## License
+
+[MIT](LICENSE)
