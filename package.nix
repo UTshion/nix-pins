@@ -28,6 +28,7 @@ stdenvNoCC.mkDerivation {
   meta = {
     description = "Dashboard + updater for the overlays, packages and pins a Nix flake maintains on top of nixpkgs";
     homepage = "https://github.com/UTshion/nix-pins";
+    license = lib.licenses.mit;
     mainProgram = "nix-pins";
     platforms = lib.platforms.unix;
   };
