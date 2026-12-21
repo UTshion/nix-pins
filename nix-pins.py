@@ -19,6 +19,8 @@ Subcommands:
   sync    warn → pick by number → run the batch (adopt / update / disable / input).
   list    show the entries.
   disable/enable  flip an Entry off/on, reversibly.
+  nixpkgs  the nixpkgs Gate (nixpkgs_gate.py): cooldown + vulnerability-gated
+          updates of the nixpkgs inputs, per-attr Holds and Latest Pins.
 
 Exit codes: 0 = clean, 1 = work to do (outdated pin, drift, review), 2 = the tool
 or its configuration is broken (bad manifest entry, failed eval).
@@ -63,6 +65,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import nixpkgs_gate  # noqa: E402  (ships next to this script)
 
 def find_repo():
     """$NIX_PINS_REPO, else the nearest flake at or above the working directory."""
@@ -218,6 +223,29 @@ def flake_eval(attrpath, raw=False, apply=None):
 
 
 _layout = None
+_gate = False  # False = not read yet (None = the flake has no nixpkgs Gate)
+
+
+def gate_info():
+    """`.#nix-pins.gate` (policy, pins, layout), or None without a Gate. An
+    older flake whose nix-pins output has no `gate` attr counts as None."""
+    global _gate
+    if _gate is False:
+        try:
+            _gate = flake_eval(flake_attr("nix-pins", "gate"))
+        except RuntimeError as ex:
+            if "does not provide attribute" in str(ex) or "attribute 'gate' missing" in str(ex):
+                _gate = None
+            else:
+                raise ConfigError(f"the flake's nix-pins.gate does not evaluate:\n{ex}") from ex
+    return _gate
+
+
+def gate_ctx():
+    return nixpkgs_gate.Ctx(
+        REPO, PROG, run, flake_eval, flake_attr,
+        {"red": red, "green": green, "yellow": yellow, "cyan": cyan, "dim": dim, "bold": bold},
+    )
 
 
 def layout():
@@ -243,7 +271,7 @@ def owned_paths():
     clean, so that `git checkout --` is always a complete undo."""
     lay = layout()
     paths = [lay["manifest"], lay["overlays"], lay["packages"], lay.get("autoPins"),
-             "flake.nix", "flake.lock"]
+             "flake.nix", "flake.lock", *nixpkgs_gate.owned_paths(gate_info())]
     return list(dict.fromkeys(p for p in paths if p))
 
 
@@ -1116,11 +1144,19 @@ def cmd_check(args):
         except Exception as ex:  # noqa: BLE001
             print(yellow(f"warning: .#nix-pins.installed eval failed: {ex}"), file=sys.stderr)
 
+    gate_lines, gate_failing, gate_data = [], False, None
+    if gate_info() is not None:
+        try:
+            gate_lines, gate_failing, gate_data = nixpkgs_gate.status(gate_ctx())
+        except nixpkgs_gate.GateError as ex:
+            raise ConfigError(f"nixpkgs Gate: {ex}") from ex
+
     if args.json:
         out = {
             "entries": [{k: v for k, v in r.items() if k not in ("entry",)} for r in rows],
             "casks": [{k: v for k, v in c.items() if k != "live"} for c in cask_rows],
             "drift": drift,
+            "nixpkgsGate": gate_data,
         }
         print(json.dumps(out, indent=2))
     else:
@@ -1219,11 +1255,17 @@ def cmd_check(args):
         for f in drift:
             warned = True
             print(red(f"⚠ drift: {f}"))
+        if gate_lines:
+            print()
+            for line in gate_lines:
+                print(line)
+            warned = warned or gate_failing
         if not warned:
             print(green("✓ all pins up to date, nothing to review, no drift"))
 
     failing = (
-        bool(drift)
+        gate_failing
+        or bool(drift)
         or any(r["status"] == "OUTDATED" and r["enabled"] for r in rows)
         or any(c["status"] in ("OUTDATED", "MISMATCH") for c in cask_rows)
     )
@@ -1954,6 +1996,8 @@ def main():
     p_enable = sub.add_parser("enable", parents=[common, dirty], help="disable の逆")
     p_enable.add_argument("name")
 
+    nixpkgs_gate.add_parsers(sub, common, dirty)
+
     argv = sys.argv[1:] or ["check"]
     args = parser.parse_args(argv)
     USE_COLOR = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
@@ -1970,7 +2014,12 @@ def main():
             return cmd_toggle(args, enable=False)
         if args.cmd == "enable":
             return cmd_toggle(args, enable=True)
+        if args.cmd == "nixpkgs":
+            return nixpkgs_gate.dispatch(gate_ctx(), args, require_clean_tree)
         return cmd_check(args)
+    except nixpkgs_gate.GateError as ex:
+        print(red(f"✗ nixpkgs Gate: {ex}"), file=sys.stderr)
+        return EXIT_ERROR
     except ConfigError as ex:
         # Config is broken, which is not the same as "there is work to do".
         print(red(f"✗ {ex}"), file=sys.stderr)

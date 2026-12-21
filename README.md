@@ -25,6 +25,8 @@ flake.nix         lib.mkNixPins / lib.autoPinOverlays, packages.default (CLI), a
 eval.nix          the evaluation half — becomes your flake's `nix-pins` output
 auto-pins.nix     Auto Pin loader: <dir>/<token>.json → overlays
 nix-pins.py       the CLI — dashboard, update, sync, disable/enable
+nixpkgs_gate.py   the nixpkgs Gate (`nix-pins nixpkgs …`)
+tests/            unit tests for the Gate's decision logic
 package.nix       the CLI package (stdlib-only Python, wrapped)
 example/manifest.nix  documented schema + example entries
 ```
@@ -140,6 +142,38 @@ Trust model: an Auto Pin trusts Homebrew. `url` + `sha256` come from
 `formulae.brew.sh`, and `nix build` verifies the artifact against *that* hash,
 not against an upstream signature. Casks with `sha256 = no_check` are never
 pinned.
+
+## nixpkgs Gate (optional)
+
+`nix-pins nixpkgs update` replaces `nix flake update` for the nixpkgs inputs
+listed in a policy file. Each decision is reproducible from data:
+
+- **Cooldown**: the candidate is the newest channel release whose publish time
+  (releases.nixos.org) is at or before `as-of 00:00 UTC − cooldownDays`.
+- **Scan diff**: vulnix runs over the locked closure and the candidate's
+  closure against one pinned NVD snapshot. New (pname, CVE) findings at or
+  above `minCvss` block. The snapshot is cached under
+  `~/.cache/nix-pins/nvd/<id>`, and its per-feed sha256 is recorded.
+- **Denylist**: an overlay turns a matching attr into an evaluation error, and
+  the closure is also checked by name.
+- **Holds / Latest Pins**: a single top-level attr can be taken from an exact
+  older revision (a Hold, proposed when only leaf packages block) or from the
+  channel head (a Latest Pin, explicit opt-in). Both are stored as pure data
+  (`rev` + `narHash`, read with `fetchTree`).
+- **Record**: the adopted revision and everything that went into the
+  decision. `check` reports a lock that does not match the Record.
+
+Wire it with:
+
+```nix
+nixpkgsGate = {
+  policy = ./nix-pins/nixpkgs-policy.nix; # { cooldownDays; minCvss; inputs.<name> = { channel; platform; targets; }; denylist; ignore; }
+  pins = ./nix-pins/nixpkgs-pins.json;
+  record = ./nix-pins/nixpkgs-record.json;
+};
+```
+
+Tests: `python3 -m unittest discover -s tests`.
 
 ## Developing nix-pins
 
