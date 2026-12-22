@@ -5,22 +5,33 @@
   stdenvNoCC,
   makeWrapper,
   python3,
+  vulnix,
 }:
 stdenvNoCC.mkDerivation {
   pname = "nix-pins";
-  version = "0.2.0";
+  version = "0.3.0";
 
-  src = ./nix-pins.py;
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./nix-pins.py
+      ./nixpkgs_gate.py
+    ];
+  };
   dontUnpack = true;
 
   nativeBuildInputs = [ makeWrapper ];
 
   installPhase = ''
     runHook preInstall
-    install -Dm644 $src $out/libexec/nix-pins/nix-pins.py
+    install -Dm644 $src/nix-pins.py $out/libexec/nix-pins/nix-pins.py
+    install -Dm644 $src/nixpkgs_gate.py $out/libexec/nix-pins/nixpkgs_gate.py
     # Unbuffered, so progress of long runs shows up promptly in `| tee` / CI logs.
+    # vulnix is the nixpkgs Gate's scanner: pinned here so a scan's tool version
+    # is part of the locked flake, not whatever is on PATH.
     makeWrapper ${lib.getExe python3} $out/bin/nix-pins \
       --add-flags $out/libexec/nix-pins/nix-pins.py \
+      --prefix PATH : ${lib.makeBinPath [ vulnix ]} \
       --set-default PYTHONUNBUFFERED 1
     runHook postInstall
   '';

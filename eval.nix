@@ -32,6 +32,12 @@
   caskPkgs ? null, # package set casks resolve in (Auto Pins applied), e.g. a host's `pkgs`
   overlaysDir ? root + "/overlays", # drift lint: every *.nix here needs an entry
   packagesDir ? root + "/packages", # drift lint: every */default.nix here needs an entry
+  # nixpkgs Gate (optional): gated channel updates + per-package Holds / Latest Pins.
+  #   { policy = ./nix-pins/nixpkgs-policy.nix;   # hand-written (cooldown, denylist, …)
+  #     pins   = ./nix-pins/nixpkgs-pins.json;    # written by `nix-pins nixpkgs …`
+  #     record = ./nix-pins/nixpkgs-record.json;  # written by `nix-pins nixpkgs update` }
+  # Holds/Latest Pins land in overlays.<platform>.pre, the denylist in .post.
+  nixpkgsGate ? null,
   config ? {
     allowUnfree = true;
   },
@@ -206,7 +212,92 @@ let
       )
     );
 
-  overlaysFor = platform: post: map (f: import (root + "/${f}")) (overlayFiles platform post);
+  overlaysFor =
+    platform: post:
+    (lib.optionals (!post) (gatePinOverlays platform))
+    ++ map (f: import (root + "/${f}")) (overlayFiles platform post)
+    ++ (lib.optionals post (gateDenyOverlays platform));
+
+  # ── nixpkgs Gate: Holds / Latest Pins / denylist ──────────────────────────
+  # Pins are pure data (input, attr, rev, narHash); each becomes an overlay that
+  # takes one top-level attr from that exact nixpkgs revision. fetchTree with a
+  # narHash is locked, so this stays pure evaluation.
+  gatePolicy =
+    if nixpkgsGate == null then
+      null
+    else
+      let
+        p = import nixpkgsGate.policy;
+      in
+      p
+      // {
+        denylist = p.denylist or [ ];
+        ignore = p.ignore or [ ];
+      };
+
+  gatePins =
+    if nixpkgsGate == null || !(builtins.pathExists nixpkgsGate.pins) then
+      [ ]
+    else
+      let
+        d = builtins.fromJSON (builtins.readFile nixpkgsGate.pins);
+      in
+      if (d.schema or null) != 1 then
+        throw "nix-pins: ${toString nixpkgsGate.pins}: schema ${toString (d.schema or null)}, expected 1"
+      else
+        d.pins;
+
+  inputPlatform =
+    input:
+    gatePolicy.inputs.${input}.platform
+      or (throw "nix-pins: nixpkgs Gate pin for unknown input `${input}` (not in policy.inputs)");
+
+  pinnedNixpkgs =
+    pin:
+    builtins.fetchTree {
+      type = "github";
+      owner = "NixOS";
+      repo = "nixpkgs";
+      inherit (pin) rev narHash;
+    };
+
+  pinOverlay =
+    pin: final: prev:
+    if lib.hasInfix "." pin.attr then
+      throw "nix-pins: nixpkgs Gate pin `${pin.attr}`: only top-level attrs can be pinned"
+    else
+      {
+        ${pin.attr} =
+          (import (pinnedNixpkgs pin) {
+            localSystem = prev.stdenv.hostPlatform.system;
+            inherit config;
+          }).${pin.attr};
+      };
+
+  gatePinOverlays =
+    platform: map pinOverlay (filter (pin: inputPlatform pin.input == platform) gatePins);
+
+  # A denylisted attr whose version matches becomes a throw: anything that
+  # depends on it fails evaluation, naming the reason. `versions = [ "*" ]`
+  # matches every version. (Bootstrap-stage copies are caught by the CLI's
+  # closure scan, not here.)
+  denyOverlay =
+    rule: final: prev:
+    let
+      cur = prev.${rule.attr} or null;
+      ver = if cur == null then null else (cur.version or null);
+      hit = cur != null && (elem "*" rule.versions || elem ver rule.versions);
+    in
+    lib.optionalAttrs hit {
+      ${rule.attr} = throw "nix-pins denylist: ${rule.attr} ${toString ver} is blocked — ${rule.reason}";
+    };
+
+  gateDenyOverlays =
+    platform:
+    if gatePolicy == null then
+      [ ]
+    else
+      map denyOverlay (filter (r: elem platform (r.platforms or knownPlatforms)) gatePolicy.denylist);
 
   appliedFor =
     platform:
@@ -322,6 +413,22 @@ in
   ) hosts;
 
   brewApiPath = if brewApi == null then null else brewApi.outPath;
+
+  # nixpkgs Gate, JSON-safe: the CLI reads policy/pins through here and edits
+  # the files at the layout paths. null when the repo does not use the Gate.
+  gate =
+    if nixpkgsGate == null then
+      null
+    else
+      {
+        policy = gatePolicy;
+        pins = gatePins;
+        layout = {
+          policy = relPath nixpkgsGate.policy;
+          pins = relPath nixpkgsGate.pins;
+          record = relPath nixpkgsGate.record;
+        };
+      };
 
   # exposed for tests / debugging
   inherit byName;
