@@ -26,7 +26,8 @@ eval.nix          the evaluation half — becomes your flake's `nix-pins` output
 auto-pins.nix     Auto Pin loader: <dir>/<token>.json → overlays
 nix-pins.py       the CLI — dashboard, update, sync, disable/enable
 nixpkgs_gate.py   the nixpkgs Gate (`nix-pins nixpkgs …`)
-tests/            unit tests for the Gate's decision logic
+progress.py       progress bar and spinner for the slow steps
+tests/            unit tests for the Gate's decision logic and the progress line
 package.nix       the CLI package (stdlib-only Python, wrapped)
 example/manifest.nix  documented schema + example entries
 ```
@@ -127,6 +128,17 @@ Writing subcommands require the files nix-pins owns (manifest, overlays,
 packages, Auto Pins, flake.nix/flake.lock) to be committed, so
 `git checkout --` always undoes a run (`--allow-dirty` opts out). Nothing is
 ever committed for you.
+
+Slow steps (flake evaluation, upstream lookups, downloads, verification builds,
+vulnix scans) show a progress line:
+
+```
+●···  Checking upstream versions  ███████████████▏··········   58%  7/12  pkg-l
+▌  ▐  Building pkg-l  0:42
+```
+
+It goes to stderr, and only to a terminal: pipes, logs and CI see the same output
+as before. `NO_COLOR` or `--no-color` removes the colours.
 
 Exit codes: `0` clean, `1` work to do (outdated pin, drift), `2` the manifest or
 the tool is broken — so CI can file an issue on `1` and fail on `2`.

@@ -250,13 +250,14 @@ def is_leaf(drv, referrers, aggregators):
 class Ctx:
     """What the Gate borrows from the nix-pins CLI (repo, output, evaluation)."""
 
-    def __init__(self, repo, prog, run, flake_eval, flake_attr, colors, log=print):
+    def __init__(self, repo, prog, run, flake_eval, flake_attr, colors, *, busy, log=print):
         self.repo = Path(repo)
         self.prog = prog
         self.run = run
         self.flake_eval = flake_eval
         self.flake_attr = flake_attr
         self.c = colors  # dict: red/green/yellow/cyan/dim/bold → fn
+        self.busy = busy  # busy(kind, label, total=None): progress line while something slow runs
         self.log = log
         self._gate = None
 
@@ -370,9 +371,14 @@ def release_rev(rel):
     return rev
 
 
-def find_candidate(channel, as_of, cooldown, fast_path):
+def find_candidate(ctx, channel, as_of, cooldown, fast_path):
     """(candidate, head_release, cutoff). Lists the head's series, and the one
     before it when the head series has nothing old enough yet."""
+    with ctx.busy("searching", f"Looking up {channel} releases"):
+        return _find_candidate(channel, as_of, cooldown, fast_path)
+
+
+def _find_candidate(channel, as_of, cooldown, fast_path):
     head_release, head_rev = channel_head(channel)
     _, ver = series_of(head_release)
     cutoff = cutoff_for(as_of, cooldown)
@@ -403,7 +409,8 @@ def locked_input(repo, name):
 
 
 def prefetch(ctx, rev):
-    p = ctx.run(["nix", "flake", "prefetch", "--json", f"github:NixOS/nixpkgs/{rev}"], check=False)
+    p = ctx.run(["nix", "flake", "prefetch", "--json", f"github:NixOS/nixpkgs/{rev}"], check=False,
+                waiting=("installing", f"Fetching nixpkgs {rev[:12]}"))
     if p.returncode != 0:
         raise GateError(f"nix flake prefetch github:NixOS/nixpkgs/{rev} failed:\n{p.stderr.strip()[-1500:]}")
     return json.loads(p.stdout)["hash"]
@@ -413,7 +420,7 @@ def target_drv(ctx, target, override=None):
     cmd = ["nix", "eval", "--raw", f".#{target}.drvPath"]
     if override:
         cmd += ["--override-input", override[0], f"github:NixOS/nixpkgs/{override[1]}"]
-    p = ctx.run(cmd, check=False)
+    p = ctx.run(cmd, check=False, waiting=("reading", f"Evaluating {target}"))
     if p.returncode != 0:
         raise GateError(f"evaluating {target}{' with ' + override[0] + '@' + override[1][:12] if override else ''} failed:\n"
                         + p.stderr.strip()[-2500:])
@@ -421,7 +428,8 @@ def target_drv(ctx, target, override=None):
 
 
 def closure(ctx, drvs):
-    p = ctx.run(["nix-store", "--query", "--requisites", *drvs])
+    p = ctx.run(["nix-store", "--query", "--requisites", *drvs],
+                waiting=("reading", "Listing the closure"))
     return sorted({line for line in p.stdout.split() if line.endswith(".drv")})
 
 
@@ -462,11 +470,14 @@ def fetch_snapshot(ctx, as_of):
         fn = f"nvdcve-2.0-{name}.json.gz"
         body, _ = http_get(NVD_MIRROR + fn)
         (tmp / "feeds" / fn).write_bytes(body)
+        line.advance()
         return name, hashlib.sha256(body).hexdigest()
 
-    ctx.log(ctx.c["dim"](f"   fetching NVD feeds ({', '.join(nvd_feed_names(as_of))}) …"))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        for name, digest in pool.map(get, nvd_feed_names(as_of)):
+    feeds = nvd_feed_names(as_of)
+    ctx.log(ctx.c["dim"](f"   fetching NVD feeds ({', '.join(feeds)}) …"))
+    with ctx.busy("installing", "Downloading NVD feeds", total=len(feeds)) as line, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for name, digest in pool.map(get, feeds):
             files[name] = digest
     digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:16]
     sid = f"{datetime.datetime.now(datetime.timezone.utc).date().isoformat()}-{digest}"
@@ -524,7 +535,7 @@ def vulnix_version(ctx):
     return p.stdout.strip()
 
 
-def vulnix_scan(ctx, snapshot, mirror, roots):
+def vulnix_scan(ctx, snapshot, mirror, roots, which):
     """vulnix over the derivation closure of `roots` (target .drv paths; vulnix
     walks the requisites itself). Its database lives inside the snapshot dir,
     built only from the snapshot's feeds.
@@ -534,7 +545,7 @@ def vulnix_scan(ctx, snapshot, mirror, roots):
     env_cmd = ["env", "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1"]
     p = ctx.run(env_cmd + ["vulnix", "--json", "--requisites", "--mirror", mirror,
                            "--cache-dir", str(Path(snapshot["dir"]) / "vulnix-db"),
-                           *roots], check=False)
+                           *roots], check=False, waiting=("testing", f"Scanning the {which} closure"))
     if p.returncode not in (0, 1, 2):
         raise GateError(f"vulnix failed ({p.returncode}):\n{p.stderr.strip()[-2000:]}")
     return json.loads(p.stdout or "[]")
@@ -658,9 +669,9 @@ def scan_pair(ctx, gate, inp, name, rev, snapshot):
     ctx.log(ctx.c["dim"](f"   closure: {len(old_cl)} → {len(new_cl)} derivations"))
     with SnapshotMirror(snapshot) as mirror:
         ctx.log(ctx.c["dim"]("   vulnix: locked closure …"))
-        old_scan = vulnix_scan(ctx, snapshot, mirror, old_drvs)
+        old_scan = vulnix_scan(ctx, snapshot, mirror, old_drvs, "locked")
         ctx.log(ctx.c["dim"]("   vulnix: candidate closure …"))
-        new_scan = vulnix_scan(ctx, snapshot, mirror, new_drvs)
+        new_scan = vulnix_scan(ctx, snapshot, mirror, new_drvs, "candidate")
     ctx.log(ctx.c["dim"](f"   vulnix findings (packages): locked {len(old_scan)}, candidate {len(new_scan)}"))
     if len(old_cl) > 1000 and not old_scan:
         # thousands of derivations and not one CPE match means the scan did not
@@ -713,7 +724,8 @@ def report_diff(ctx, diff, deny):
 
 
 def adopt(ctx, name, rev, nar_hash):
-    p = ctx.run(["nix", "flake", "lock", "--override-input", name, f"github:NixOS/nixpkgs/{rev}"], check=False)
+    p = ctx.run(["nix", "flake", "lock", "--override-input", name, f"github:NixOS/nixpkgs/{rev}"], check=False,
+                waiting=("installing", f"Locking {name}"))
     if p.returncode != 0:
         raise GateError(f"nix flake lock --override-input {name} failed:\n{p.stderr.strip()[-1500:]}")
     got = locked_input(ctx.repo, name)
@@ -734,7 +746,7 @@ def update_one(ctx, name, args, snapshot_box):
     prev = record["inputs"].get(name)
 
     ctx.log(c["bold"](f"→ {name} ({inp['channel']}, cooldown {cooldown}d, as-of {ctx.as_of.isoformat()})"))
-    cand, head, cutoff = find_candidate(inp["channel"], ctx.as_of, cooldown, bool(args.fast_path))
+    cand, head, cutoff = find_candidate(ctx, inp["channel"], ctx.as_of, cooldown, bool(args.fast_path))
     rev = cand.get("rev") or release_rev(cand)
     ctx.log(f"   head      {head['release']}")
     ctx.log(f"   candidate {cand['release']}  published {iso(cand['published']) or '(head)'}"
@@ -992,7 +1004,7 @@ def status(ctx, as_of=None, network=True):
                          + (f", fast path: {rec['fastPath']}" if rec.get("fastPath") else "") + ")"))
         if network:
             try:
-                cand, hd, _ = find_candidate(inp["channel"], as_of, cooldown, False)
+                cand, hd, _ = find_candidate(ctx, inp["channel"], as_of, cooldown, False)
                 heads[name] = hd
                 row["candidate"] = cand["release"]
                 lines.append(c["dim"](f"    candidate past cooldown: {cand['release']} (published {iso(cand['published'])});"
