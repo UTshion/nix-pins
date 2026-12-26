@@ -1003,7 +1003,7 @@ def update_one(ctx, name, args, box):
             fixes = [f"{p} {v}" for p, v in sorted(exploited - set(found[1]["diff"]["exploited"]))]
             ctx.log(c["yellow"](f"   ℹ urgent fix, cooldown shortened to {urgent_days}d: {', '.join(fixes)}"))
         else:
-            ctx.log(c["yellow"]("   ℹ no younger release fixes it yet"))
+            ctx.log(c["yellow"]("   ℹ no younger release both fixes it and passes"))
 
     if not chosen:
         rejected = skipped[: len(ordinary)]
