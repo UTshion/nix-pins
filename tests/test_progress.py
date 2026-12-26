@@ -68,11 +68,66 @@ class Drawing(unittest.TestCase):
         self.assertNotIn(progress.DIM, text)
 
 
+class Steps(unittest.TestCase):
+    def finished(self, error=None, env=None, **kw):
+        out = Terminal()
+        with mock.patch.dict(os.environ, env or {"TERM": "xterm", "NO_COLOR": "1"}, clear=True):
+            try:
+                with progress.Progress("reading", "eval x", stream=out, **kw):
+                    if error:
+                        raise error
+            except type(error) if error else ():
+                pass
+        return out.getvalue()
+
+    def test_a_kept_step_leaves_its_result(self):
+        self.assertRegex(self.finished(keep=True), r"^   ✔ eval x  \d+\.\ds\n$")
+        self.assertRegex(self.finished(RuntimeError(), keep=True), r"^   ✖ eval x  \d+\.\ds\n$")
+        self.assertEqual(self.finished(), "")
+        self.assertEqual(self.finished(env={"CI": "true", "TERM": "xterm"}, keep=True), "")
+
+    def test_took(self):
+        self.assertEqual([progress.took(s) for s in (0, 2.49, 59.99, 67)], ["0.0s", "2.4s", "59.9s", "1:07"])
+
+    def test_title_is_set_and_put_back_once(self):
+        out = Terminal()
+        with mock.patch.dict(os.environ, {"TERM": "xterm"}, clear=True):
+            for done in (1, 2):
+                with progress.Progress("reading", "Reading", total=4, done=done, stream=out) as p:
+                    p._draw()
+        progress.TITLE.back()
+        progress.TITLE.back()
+        text = out.getvalue()
+        self.assertIn("\x1b]0;Reading 25%\x07", text)
+        self.assertIn("\x1b]0;Reading 50%\x07", text)
+        self.assertEqual((text.count(progress.TITLE_KEEP), text.count(progress.TITLE_BACK)), (1, 1))
+
+    def test_a_pause_is_shown_and_goes_away(self):
+        out = Terminal()
+        with mock.patch.dict(os.environ, {"TERM": "xterm", "NO_COLOR": "1"}, clear=True):
+            with progress.Progress("searching", "Checking", total=4, stream=out) as p, \
+                    mock.patch.object(progress, "_columns", return_value=120):
+                p.note("foo")
+                with p.waiting("rate limited, retrying in 4s"):
+                    p._draw()
+                self.assertIn("rate limited, retrying in 4s", out.getvalue())
+                p._draw()
+                self.assertTrue(out.getvalue().rstrip("\x07").count("foo"))
+        progress.TITLE.back()
+
+    def test_off_a_terminal_a_step_is_a_plain_line(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), nix_pins.step("reading", "eval x"):
+            pass
+        self.assertIn("   eval x", out.getvalue())
+        self.assertNotIn("✔", out.getvalue())
+
+
 class Busy(unittest.TestCase):
     def test_every_spinner_in_use_exists(self):
         for name in ("nix-pins.py", "nixpkgs_gate.py"):
             with open(os.path.join(ROOT, name), encoding="utf-8") as f:
-                used = re.findall(r'(?:busy|waiting=)\("(\w+)"', f.read())
+                used = re.findall(r'(?:busy|step|waiting=)\("(\w+)"', f.read())
             self.assertTrue(used)
             self.assertLessEqual(set(used), set(progress.SPINNERS))
 

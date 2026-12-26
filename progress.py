@@ -1,5 +1,8 @@
 """Progress bar and spinner for the slow parts (stdlib only, Python 3.9+).
 
+    with Progress("compiling", "Building foo", keep=True):
+        ...                # leaves "✔ Building foo  12.3s" behind, or ✖ on an error
+
     with Progress("searching", "Checking upstream versions", total=len(entries)) as p:
         p.note(entry)      # what is being worked on
         p.advance()
@@ -12,8 +15,12 @@ It draws on stderr, and only on a terminal. In a pipe or a log, with ``CI`` set 
 with ``TERM=dumb``, nothing is written. ``NO_COLOR`` drops the colours. Nothing is
 drawn in the first 0.3 s, so short work does not flicker.
 
-The frames, their speed and the smooth bar are from cli-kit
-(https://github.com/benjilx/cli-kit, MIT, (c) 2026 Ben Gordon).
+The title of the window or tab says the same, so a long run can be followed from
+another tab. It is put back at the end.
+
+The frames, their speed, the smooth bar, the ticks with a time and the title are
+from cli-kit (https://github.com/benjilx/cli-kit, MIT, (c) 2026 Ben Gordon), as
+of 1.23.0.
 """
 from __future__ import annotations
 
@@ -39,11 +46,15 @@ SPINNERS = {
                          "▄▄▀▁", "▄▄▄▁", "▄▄▄▔", "▄▄▄▀", "▄▄▄▄", "▄▄▄▄", "▄▄▄▄", "▄▄▄▄"]),
     "testing": (200, ["○○○○", "○○○○", "○●○○", "○●○●", "●●○●", "●●●●", "●●●●", "●●●●"]),
     "compiling": (100, ["▌  ▐", "▌  ▐", "▌  ▐", "▐  ▌", " ▌▐ ", " ▐▌ ", " ▐▌ ", " ▐▌ "]),
+    "connecting": (100, ["●──○", "○•─○", "○─•○", "○──●", "○──●", "○─•○", "○•─○", "●──○"]),
+    "rateLimited": (500, ["◷", "◶", "◵", "◴"]),
 }
 PARTS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
 
-ACCENT, DIM, RED, RESET = "\x1b[36m", "\x1b[2m", "\x1b[31m", "\x1b[0m"
+ACCENT, DIM, RED, GREEN, RESET = "\x1b[36m", "\x1b[2m", "\x1b[31m", "\x1b[32m", "\x1b[0m"
 ERASE, HIDE, SHOW = "\r\x1b[2K", "\x1b[?25l", "\x1b[?25h"
+
+TITLE_KEEP, TITLE_BACK = "\x1b[22;0t", "\x1b]0;\x07\x1b[23;0t"  # xterm's title stack
 
 Segment = Tuple[str, str]  # (text, style)
 
@@ -96,6 +107,11 @@ def clock(seconds: float) -> str:
     return f"{minutes}:{secs:02d}"
 
 
+def took(seconds: float) -> str:
+    """How long a finished step took: 2.4s, 1:07."""
+    return clock(seconds) if seconds >= 60 else f"{int(max(seconds, 0) * 10) / 10:.1f}s"
+
+
 def layout(columns: int, spinner: str, label: str, detail: str, done: float, total: Optional[float],
            elapsed: float, in_bytes: bool = False) -> List[Segment]:
     """One line that fits in ``columns``. The detail goes first, then the bar gets narrower, then the label is cut."""
@@ -135,7 +151,7 @@ def animated(stream: TextIO, spinner: str = "") -> bool:
     try:
         if not stream.isatty():
             return False
-        "".join([*PARTS, "█·…✘", spinner]).encode(getattr(stream, "encoding", None) or "utf-8")
+        "".join([*PARTS, "█·…✘✔✖", spinner]).encode(getattr(stream, "encoding", None) or "utf-8")
     except (OSError, ValueError, LookupError):  # closed, or a code page without these characters
         return False
     return os.name != "nt" or _windows_escapes(stream)
@@ -161,14 +177,49 @@ def _columns(stream: TextIO) -> int:
         return 80
 
 
+class _Title:
+    """The title of the window or tab. Kept once and put back when the program
+    ends, not after each line: that would flicker."""
+
+    def __init__(self) -> None:
+        self.stream: Optional[TextIO] = None
+        self.text = ""
+
+    def set(self, stream: TextIO, text: str) -> None:
+        if text == self.text and stream is self.stream:
+            return
+        if self.stream is not stream:
+            self.back()
+            stream.write(TITLE_KEEP)
+            self.stream = stream
+            atexit.register(self.back)
+        self.text = text
+        stream.write(f"\x1b]0;{text}\x07")
+
+    def back(self) -> None:
+        stream, self.stream, self.text = self.stream, None, ""
+        atexit.unregister(self.back)
+        if stream is not None:
+            try:
+                stream.write(TITLE_BACK)
+                stream.flush()
+            except (OSError, ValueError):  # the terminal went away
+                pass
+
+
+TITLE = _Title()
+
+
 class Progress:
     """The line of one piece of work. Use it as a context manager; two at once would fight over the line."""
 
     def __init__(self, kind: str, label: str, total: Optional[float] = None, *, done: float = 0, in_bytes: bool = False,
-                 stream: Optional[TextIO] = None) -> None:
+                 keep: bool = False, stream: Optional[TextIO] = None) -> None:
         self.interval, self.frames = SPINNERS[kind][0] / 1000, SPINNERS[kind][1]
         self.label, self.total, self.done, self.in_bytes = one_line(label), total, done, in_bytes
         self.detail = ""
+        self.keep = keep
+        self._waits: List[str] = []  # pauses going on now (lookups run in parallel)
         self.stream = stream or sys.stderr
         self.active = animated(self.stream, "".join(self.frames))
         self.colour = not os.environ.get("NO_COLOR")
@@ -188,6 +239,17 @@ class Progress:
     def advance(self, by: float = 1) -> None:
         with self._lock:  # the parallel lookups report from their own threads
             self.done += by
+
+    @contextmanager
+    def waiting(self, why: str) -> Iterator[None]:
+        """Nothing moves until a pause is over: show why instead of the detail."""
+        with self._lock:
+            self._waits.append(one_line(why))
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._waits.remove(one_line(why))
 
     def track(self, items: Iterable[Any], name: Callable[[Any], object] = str) -> Iterator[Any]:
         """The items one by one, naming each and counting it when the next is asked for."""
@@ -231,10 +293,19 @@ class Progress:
 
     def _draw(self) -> None:
         elapsed = time.monotonic() - self._started
-        frame = self.frames[int(elapsed / self.interval) % len(self.frames)]
-        line = layout(_columns(self.stream), frame, self.label, self.detail, self.done, self.total, elapsed, self.in_bytes)
+        interval, frames = self.interval, self.frames
+        if self._waits:
+            interval, frames = SPINNERS["rateLimited"][0] / 1000, SPINNERS["rateLimited"][1]
+        frame = frames[int(elapsed / interval) % len(frames)]
+        detail = self._waits[-1] if self._waits else self.detail
+        line = layout(_columns(self.stream), frame, self.label, detail, self.done, self.total, elapsed, self.in_bytes)
         self._write((ERASE if self.drawn else HIDE + ERASE) + self._paint(line))
         self.drawn = self.shown = True
+        share = f" {int(min(self.done / self.total, 1) * 100)}%" if self.total else ""
+        try:
+            TITLE.set(self.stream, f"{self.label}{share}")
+        except (OSError, ValueError):  # the terminal went away
+            self.active = False
 
     def _erase(self) -> None:
         if self.drawn:
@@ -262,11 +333,16 @@ class Progress:
 
     def __exit__(self, kind: Any, value: Any, _trace: Any) -> None:
         shown = self.shown
+        seconds = time.monotonic() - self._started
         self.close()
         stopped = isinstance(value, KeyboardInterrupt) or (
             isinstance(value, SystemExit) and isinstance(value.code, int) and value.code >= 128)
         if stopped and shown:
             self._write(self._paint([("✘", RED), (f"  {self.label}  interrupted\n", "")]))
+        elif self.keep and self.active:
+            mark = ("   ✖", RED) if kind else ("   ✔", GREEN)
+            label = clip(self.label, max(_columns(self.stream) - 14, 1))
+            self._write(self._paint([mark, (f" {label}", ""), (f"  {took(seconds)}", DIM)]) + "\n")
 
     def close(self) -> None:
         """Take the line away for good and give the cursor back. Calling it twice is fine."""
@@ -293,4 +369,5 @@ class Progress:
 
     def _die(self, number: int, _frame: Any) -> None:
         self.close()  # puts the default action back
+        TITLE.back()  # atexit does not run
         os.kill(os.getpid(), number)

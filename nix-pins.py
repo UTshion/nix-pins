@@ -69,7 +69,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import nixpkgs_gate  # noqa: E402  (ships next to this script)
-from progress import Progress  # noqa: E402
+from progress import Progress, animated  # noqa: E402
 
 def find_repo():
     """$NIX_PINS_REPO, else the nearest flake at or above the working directory."""
@@ -167,24 +167,35 @@ _line = None  # the Progress on the screen, if any
 
 
 @contextlib.contextmanager
-def busy(kind, label, total=None):
+def busy(kind, label, total=None, keep=False):
     """Show that something slow is running (stderr, terminals only — progress.py).
 
     One line at a time: inside another `busy`, only the detail of the outer line
-    changes, so only the outermost one may count.
+    changes, so only the outermost one may count. `keep`: see `step`.
     """
     global _line
     if _line is not None:
         _line.note(label)
         yield _line
         return
-    _line = Progress(kind, label, total)
+    _line = Progress(kind, label, total, keep=keep)
     _line.colour = _line.colour and LINE_COLOR
     try:
         with _line:
             yield _line
     finally:
         _line = None
+
+
+@contextlib.contextmanager
+def step(kind, label):
+    """`busy` for one step of a longer job. On a terminal it leaves `✔ label  12.3s`
+    (or ✖) behind; elsewhere the label is printed once, as a plain log line."""
+    keep = _line is None and sys.stdout.isatty() and animated(sys.stderr)
+    if not keep:
+        print(dim(f"   {label}"))
+    with busy(kind, label, keep=keep) as line:
+        yield line
 
 
 def run(cmd, check=True, timeout=None, waiting=None):
@@ -274,7 +285,7 @@ def gate_ctx():
     return nixpkgs_gate.Ctx(
         REPO, PROG, run, flake_eval, flake_attr,
         {"red": red, "green": green, "yellow": yellow, "cyan": cyan, "dim": dim, "bold": bold},
-        busy=busy,
+        busy=busy, step=step,
     )
 
 
@@ -684,6 +695,16 @@ def compare_versions(a, b):
 RETRY_CODES = {403, 429, 500, 502, 503, 504}
 
 
+def pause(seconds, why):
+    """Wait before a retry, and say so on the progress line: a lookup that sits
+    out a rate limit looks stuck otherwise."""
+    if _line is None:
+        time.sleep(seconds)
+        return
+    with _line.waiting(f"{why}, retrying in {seconds:.0f}s"):
+        time.sleep(seconds)
+
+
 def http_json(url):
     """GET + parse JSON, retrying rate limits and transient 5xx with backoff.
 
@@ -707,7 +728,7 @@ def http_json(url):
                 delay = float(after) if after else 0.0
             except ValueError:
                 delay = 0.0
-            time.sleep(min(delay or 2.0**attempt, 15))
+            pause(min(delay or 2.0**attempt, 15), "rate limited" if ex.code in (403, 429) else f"HTTP {ex.code}")
         except (urllib.error.URLError, TimeoutError):
             if last:
                 raise
