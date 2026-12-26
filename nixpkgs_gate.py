@@ -6,23 +6,31 @@ a deterministic function of data that is either in the repo or recorded there:
 
     decision = f(policy, channel history, as-of date, NVD snapshot, pins)
 
-  1. Cooldown — adopt the newest channel release published at least
-     `cooldownDays` before the as-of date (releases.nixos.org history; entries
-     older than the cutoff never change, so the same as-of date always picks
-     the same revision). `--fast-path REASON` takes the channel head instead,
-     and the reason is recorded.
-  2. Denylist — policy rules (attr + versions). The flake applies them as an
+  1. Candidates — the channel releases (releases.nixos.org history) newer than
+     the adopted one and published at least `cooldownDays` before the as-of
+     date, newest first. The first one that passes is adopted, so one bad
+     release costs a few days of freshness, not the whole update. The Gate never
+     moves back past the adopted release. `--fast-path REASON` takes the channel
+     head instead, and the reason is recorded.
+  2. Provenance — a candidate must be an ancestor of (or equal to) the official
+     channel branch. GitHub serves commits of any fork under NixOS/nixpkgs/<rev>,
+     so the revision alone proves nothing. Checked before anything is evaluated.
+  3. Denylist — policy rules (attr + versions). The flake applies them as an
      overlay that turns a match into an evaluation error; the Gate also checks
      the candidate's whole derivation closure by name, which catches copies the
      overlay cannot see (stdenv bootstrap stages).
-  3. Vulnerability diff — vulnix over the old and the new closure against the
-     *same* pinned NVD snapshot; only findings that are new (by pname + CVE) and
-     at or above `minCvss` block. Unscored and below-threshold ones are reported.
-  4. When the new revision fails: if every offender is a leaf (nothing in the
-     closure but environment aggregators depends on it), a Hold is proposed —
-     keep just that attr at the current revision — and `--accept-holds` writes
-     it, re-scans, and adopts. If any offender is a library, the update is
-     refused for that input as a whole.
+  4. Vulnerability diff — vulnix over the adopted and the candidate closure
+     against the *same* pinned NVD snapshot. New (pname, CVE) findings block at
+     or above `minCvss`, and at any score when CISA lists the CVE as exploited
+     (KEV; the flag is part of the NVD feeds). The rest is reported.
+  5. Holds — if every offender is a leaf (nothing in the closure but environment
+     aggregators depends on it), keep just that attr at the current revision and
+     re-scan. Applied with `--accept-holds` or `autoHold = true`. Holds the Gate
+     wrote are dropped and re-decided on every update, so they cannot go stale.
+     If any offender is a library, the candidate is rejected.
+  6. Urgent fixes — with `urgentCooldownDays` set: when the outcome of 1-5 still
+     contains a KEV CVE and a release past this shorter cooldown no longer does,
+     that release is taken, provided it passes 2-5 as well.
 
 Pins (nixpkgs-pins.json) — one top-level attr taken from one exact nixpkgs rev:
   hold    stay on an older revision (written by the Gate or `nixpkgs hold`)
@@ -34,13 +42,14 @@ as-of date and cooldown, the scanner version, the NVD snapshot id and per-file
 sha256, and the findings. `check` compares flake.lock against it, so a lock
 moved outside the Gate (`nix flake update`) shows up as work to do.
 
-The pure decision logic (candidate choice, finding diff, denylist match, leaf
-classification) has no I/O and is covered by tests/test_nixpkgs_gate.py.
+The pure decision logic (candidate order, finding diff, denylist match, leaf
+classification) has no I/O; it and the search over candidates are covered by tests/test_nixpkgs_gate.py.
 """
 
 import concurrent.futures
 import datetime
 import functools
+import gzip
 import hashlib
 import http.server
 import json
@@ -60,6 +69,7 @@ S3_BUCKET = "https://nix-releases.s3.amazonaws.com/"
 RELEASES = "https://releases.nixos.org/"
 CHANNELS = "https://channels.nixos.org/"
 NVD_MIRROR = "https://nvd.nist.gov/feeds/json/cve/2.0/"
+GITHUB_API = "https://api.github.com/"
 NVD_YEARS_BACK = 5  # vulnix reads the current year and the 5 before it
 HTTP_TIMEOUT = 60
 
@@ -91,6 +101,11 @@ DEFAULT_AGGREGATORS = [
 
 class GateError(RuntimeError):
     """The Gate cannot decide (bad policy, unreachable data, eval failure)."""
+
+
+class EvalError(GateError):
+    """A target does not evaluate at this revision (that release is unusable,
+    an older one may still be fine)."""
 
 
 # ── pure logic ───────────────────────────────────────────────────────────────
@@ -137,27 +152,36 @@ def cutoff_for(as_of, cooldown_days):
     return start - datetime.timedelta(days=cooldown_days)
 
 
-def choose_candidate(releases, cutoff, fast_path=False):
-    """Newest release with published ≤ cutoff (or newest of all on the fast
-    path). `releases`: [{release, published (aware datetime), short}].
-    Ties on the timestamp break on the release name, so the result is total."""
-    pool = releases if fast_path else [r for r in releases if r["published"] <= cutoff]
-    if not pool:
-        return None
-    return max(pool, key=lambda r: (r["published"], r["release"]))
+def choose_candidate(releases, cutoff):
+    """Newest release with published ≤ cutoff. `releases`: [{release, published
+    (aware datetime), short}]. Ties on the timestamp break on the release name,
+    so the result is total."""
+    return next(iter(candidates_between(releases, None, cutoff, 1)), None)
 
 
-def finding_keys(scan):
+def candidates_between(releases, floor, cutoff, limit):
+    """Releases with floor < published ≤ cutoff, newest first, at most `limit`.
+    Without a floor (nothing adopted yet) only the newest one: anything older
+    would be a guess about how far back is still acceptable."""
+    pool = [r for r in releases if r["published"] <= cutoff and (floor is None or r["published"] > floor)]
+    pool.sort(key=lambda r: (r["published"], r["release"]), reverse=True)
+    return pool[: limit if floor is not None else 1]
+
+
+def finding_keys(scan, scores=None):
     """vulnix JSON → {(pname, cve): {"version", "cvss"}}. A package that appears
     in several derivations keeps the highest score / the last version seen in
-    sorted order, so the map is deterministic."""
+    sorted order, so the map is deterministic. `scores` fills in CVEs vulnix has
+    no CVSS v3 score for (it does not report v4)."""
     out = {}
     for item in sorted(scan, key=lambda i: (i.get("pname") or "", i.get("version") or "", i.get("derivation") or "")):
         pname = item.get("pname") or parse_drv_name(item.get("name", ""))[0]
-        scores = item.get("cvssv3_basescore") or {}
+        v3 = item.get("cvssv3_basescore") or {}
         for cve in item.get("affected_by") or []:
             prev = out.get((pname, cve))
-            score = scores.get(cve)
+            score = v3.get(cve)
+            if score is None:
+                score = (scores or {}).get(cve)
             if prev is None or (score or 0) >= (prev["cvss"] or 0):
                 out[(pname, cve)] = {"version": item.get("version"), "cvss": score,
                                      "derivation": item.get("derivation")}
@@ -180,28 +204,39 @@ def is_ignored(pname, cve, ignore, as_of):
     return None
 
 
-def diff_findings(old_scan, new_scan, min_cvss, ignore, as_of):
+def diff_findings(old_scan, new_scan, min_cvss, ignore, as_of, advisories=None):
     """Classify the new closure's findings against the old one.
 
-    blocking  new (pname, CVE) with CVSS ≥ min_cvss, not ignored
-    unscored  new, no CVSS score (reported, never blocking: vulnix matches
+    blocking  new (pname, CVE) with CVSS ≥ min_cvss or known exploited, not ignored
+    unscored  new, no CVSS score of any version (reported, never blocking: vulnix matches
               CPEs heuristically and these are mostly noise)
     below     new, scored under the threshold
     ignored   new, matched by an active ignore rule
     carried   present before and after (the update does not make it worse)
+    fixed     how many old findings at or above min_cvss are gone
+    exploited known-exploited CVEs in the new closure (carried ones too), not
+              ignored: what an urgent fix is looked for
     """
-    old = finding_keys(old_scan)
-    new = finding_keys(new_scan)
+    advisories = advisories or {"scores": {}, "kev": set()}
+    kev = advisories["kev"]
+    old = finding_keys(old_scan, advisories["scores"])
+    new = finding_keys(new_scan, advisories["scores"])
     res = {"blocking": [], "unscored": [], "below": [], "ignored": [], "carried": 0}
+    res["fixed"] = sum(1 for k, v in old.items() if k not in new and (v["cvss"] or 0) >= min_cvss)
+    res["exploited"] = sorted((p, c) for p, c in new if c in kev and not is_ignored(p, c, ignore, as_of))
     for (pname, cve), info in sorted(new.items()):
         if (pname, cve) in old:
             res["carried"] += 1
             continue
         row = {"pname": pname, "version": info["version"], "cve": cve, "cvss": info["cvss"],
                "derivation": info["derivation"]}
+        if cve in kev:
+            row["exploited"] = True
         rule = is_ignored(pname, cve, ignore, as_of)
         if rule:
             res["ignored"].append(dict(row, reason=rule.get("reason")))
+        elif cve in kev:
+            res["blocking"].append(row)
         elif info["cvss"] is None:
             res["unscored"].append(row)
         elif info["cvss"] >= min_cvss:
@@ -370,24 +405,45 @@ def release_rev(rel):
     return rev
 
 
-def find_candidate(channel, as_of, cooldown, fast_path):
-    """(candidate, head_release, cutoff). Lists the head's series, and the one
-    before it when the head series has nothing old enough yet."""
+def verify_provenance(ctx, channel, rev):
+    """`rev` must be on the official channel branch. Fails closed: no answer
+    from GitHub means no adoption."""
+    path = f"repos/NixOS/nixpkgs/compare/{channel}...{rev}?per_page=1"
+    if shutil.which("gh"):
+        p = ctx.run(["gh", "api", path, "--jq", ".status"], check=False)
+        if p.returncode != 0:
+            raise GateError(f"cannot verify that {rev[:12]} is on {channel}: {p.stderr.strip()[-500:]}")
+        got = p.stdout.strip()
+    else:
+        body, _ = http_get(GITHUB_API + path)
+        got = json.loads(body).get("status")
+    if got not in ("behind", "identical"):
+        raise GateError(f"{rev} is not on the official {channel} branch (compare: {got!r}) — refusing it")
+
+
+def history_since(channel, since):
+    """Releases of the channel reaching back to at least `since`, across the
+    series boundary (27.05 → 26.11) when needed."""
     head_release, head_rev = channel_head(channel)
     _, ver = series_of(head_release)
-    cutoff = cutoff_for(as_of, cooldown)
     releases = list_series(channel, ver)
-    cand = choose_candidate(releases, cutoff, fast_path)
-    if cand is None:
-        cand = choose_candidate(list_series(channel, previous_series(ver)), cutoff, fast_path)
+    for _ in range(3):
+        if releases and min(r["published"] for r in releases) <= since:
+            break
+        ver = previous_series(ver)
+        releases += list_series(channel, ver)
+    return releases, {"release": head_release, "rev": head_rev}
+
+
+def find_candidate(channel, as_of, cooldown):
+    """(candidate, head, cutoff) for the dashboard: the newest release past the
+    cooldown, whether or not it would pass the scan."""
+    cutoff = cutoff_for(as_of, cooldown)
+    releases, head = history_since(channel, cutoff)
+    cand = choose_candidate(releases, cutoff)
     if cand is None:
         raise GateError(f"{channel}: no release published before {cutoff.isoformat()}")
-    if fast_path and cand["release"] != head_release:
-        # The S3 listing can trail channels.nixos.org by a moment; the fast path
-        # means "the head", so trust the redirect.
-        cand = {"release": head_release, "short": head_rev[:12], "key": None, "published": None,
-                "rev": head_rev}
-    return cand, {"release": head_release, "rev": head_rev}, cutoff
+    return cand, head, cutoff
 
 
 # ── flake / nix helpers ──────────────────────────────────────────────────────
@@ -415,7 +471,7 @@ def target_drv(ctx, target, override=None):
         cmd += ["--override-input", override[0], f"github:NixOS/nixpkgs/{override[1]}"]
     p = ctx.run(cmd, check=False)
     if p.returncode != 0:
-        raise GateError(f"evaluating {target}{' with ' + override[0] + '@' + override[1][:12] if override else ''} failed:\n"
+        raise EvalError(f"evaluating {target}{' with ' + override[0] + '@' + override[1][:12] if override else ''} failed:\n"
                         + p.stderr.strip()[-2500:])
     return p.stdout.strip()
 
@@ -491,6 +547,29 @@ def load_snapshot(sid):
         if got != want:
             raise GateError(f"NVD snapshot {sid}: {name} sha256 {got} ≠ recorded {want}")
     return dict(meta, dir=str(d))
+
+
+def load_advisories(snapshot):
+    """What vulnix does not report, from the same snapshot: {"scores": {cve:
+    CVSS v4 base score, for CVEs without a v3 one}, "kev": {cve, …}} (KEV = CISA
+    Known Exploited Vulnerabilities, `cisaExploitAdd` in the feeds)."""
+    scores, kev = {}, set()
+    # "modified" sorts after the years, so its newer records win
+    for name in sorted(snapshot["files"]):
+        with gzip.open(Path(snapshot["dir"]) / "feeds" / f"nvdcve-2.0-{name}.json.gz") as f:
+            items = json.load(f)["vulnerabilities"]
+        for item in items:
+            cve = item["cve"]
+            cid, metrics = cve["id"], cve.get("metrics") or {}
+            scores.pop(cid, None)
+            kev.discard(cid)
+            if cve.get("cisaExploitAdd"):
+                kev.add(cid)
+            if not (metrics.get("cvssMetricV31") or metrics.get("cvssMetricV30")):
+                v4 = [m["cvssData"]["baseScore"] for m in metrics.get("cvssMetricV40") or []]
+                if v4:
+                    scores[cid] = float(max(v4))
+    return {"scores": scores, "kev": kev}
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -646,31 +725,32 @@ def eval_targets(ctx, inp, override=None):
 
 def short_rows(rows):
     return [f"{r['pname']} {r['version'] or '?'} {r['cve']}" + (f" cvss={r['cvss']}" if r.get("cvss") is not None else "")
+            + (" exploited" if r.get("exploited") else "")
             for r in rows]
 
 
-def scan_pair(ctx, gate, inp, name, rev, snapshot):
-    """Old (locked) vs new (rev) closures → diff + denylist hits + new closure."""
-    old_drvs = eval_targets(ctx, inp)
-    new_drvs = eval_targets(ctx, inp, (name, rev))
-    old_cl = closure(ctx, old_drvs)
-    new_cl = closure(ctx, new_drvs)
-    ctx.log(ctx.c["dim"](f"   closure: {len(old_cl)} → {len(new_cl)} derivations"))
-    with SnapshotMirror(snapshot) as mirror:
-        ctx.log(ctx.c["dim"]("   vulnix: locked closure …"))
-        old_scan = vulnix_scan(ctx, snapshot, mirror, old_drvs)
-        ctx.log(ctx.c["dim"]("   vulnix: candidate closure …"))
-        new_scan = vulnix_scan(ctx, snapshot, mirror, new_drvs)
-    ctx.log(ctx.c["dim"](f"   vulnix findings (packages): locked {len(old_scan)}, candidate {len(new_scan)}"))
-    if len(old_cl) > 1000 and not old_scan:
+def scan_closure(ctx, inp, snap, override=None):
+    """Evaluate the targets (at the lock, or with `override`) and scan their
+    derivation closure → {"scan", "closure"}."""
+    drvs = eval_targets(ctx, inp, override)
+    cl = closure(ctx, drvs)
+    ctx.log(ctx.c["dim"](f"   vulnix: {len(cl)} derivations …"))
+    with SnapshotMirror(snap) as mirror:
+        scan = vulnix_scan(ctx, snap, mirror, drvs)
+    if len(cl) > 1000 and not scan:
         # thousands of derivations and not one CPE match means the scan did not
         # run, not that the closure is clean — never pass that off as "safe"
-        raise GateError("vulnix reported nothing for the locked closure — the scan is not trustworthy")
+        raise GateError("vulnix reported nothing for a full closure — the scan is not trustworthy")
+    return {"scan": scan, "closure": cl}
+
+
+def judge(ctx, gate, inp, base, new):
+    """Candidate scan against the baseline scan → (diff, denylist hits)."""
     policy = gate["policy"]
-    diff = diff_findings(old_scan, new_scan, float(policy.get("minCvss", 7.0)),
-                         policy.get("ignore") or [], ctx.as_of)
-    deny = denylist_hits([store_name(d) for d in new_cl], denylist_for(gate, inp["platform"]))
-    return diff, deny, new_cl, (len(old_cl), len(new_cl))
+    diff = diff_findings(base["scan"], new["scan"], float(policy.get("minCvss", 7.0)),
+                         policy.get("ignore") or [], ctx.as_of, base["advisories"])
+    deny = denylist_hits([store_name(d) for d in new["closure"]], denylist_for(gate, inp["platform"]))
+    return diff, deny
 
 
 def offenders(diff, deny, new_cl):
@@ -703,13 +783,14 @@ def report_diff(ctx, diff, deny):
     for h in deny:
         ctx.log(c["red"](f"   ✗ denylist: {h['name']} — {h['reason']}"))
     for r in diff["blocking"]:
-        ctx.log(c["red"](f"   ✗ new {r['cve']} (cvss {r['cvss']}) in {r['pname']} {r['version']}"))
+        ctx.log(c["red"](f"   ✗ new {r['cve']} (cvss {r['cvss']}{', known exploited' if r.get('exploited') else ''}) in {r['pname']} {r['version']}"))
     if diff["ignored"]:
         ctx.log(c["dim"](f"   · {len(diff['ignored'])} new finding(s) ignored by policy"))
     if diff["below"] or diff["unscored"]:
         ctx.log(c["dim"](f"   · new below threshold: {len(diff['below'])}, unscored: {len(diff['unscored'])}"
                          " (reported in the record, not blocking)"))
-    ctx.log(c["dim"](f"   · carried over (already in the locked closure): {diff['carried']}"))
+    ctx.log(c["dim"](f"   · carried over (already in the adopted closure): {diff['carried']};"
+                     f" fixed at or above the threshold: {diff['fixed']}"))
 
 
 def adopt(ctx, name, rev, nar_hash):
@@ -722,125 +803,299 @@ def adopt(ctx, name, rev, nar_hash):
                         f" expected {rev} / {nar_hash}")
 
 
-def update_one(ctx, name, args, snapshot_box):
-    """Returns "current" | "adopted" | "blocked" (+ writes when not dry-run)."""
+GATE_HOLD = "gate:"  # reason prefix of Holds the Gate wrote (and may drop again)
+
+
+def is_gate_hold(pin, name):
+    return pin["input"] == name and pin["mode"] == "hold" and str(pin.get("reason", "")).startswith(GATE_HOLD)
+
+
+def write_pins(ctx, pins):
+    """Put `pins` in the working tree, where the flake evaluation reads them. A
+    new file has to be staged for that; a tracked one is left alone in the index."""
+    path = ctx.path("pins")
+    if not pins["pins"] and not path.exists():
+        return
+    write_json(path, pins)
+    if ctx.run(["git", "ls-files", "--error-unmatch", "--", str(path)], check=False).returncode != 0:
+        stage(ctx, path)
+
+
+def try_release(ctx, gate, inp, name, rel, base, auto_hold):
+    """Judge one release. Returns {"ok", "why", "diff", "sizes", "holds", "pins"};
+    leaves the pins file as it found it."""
+    c = ctx.c
+    rev = rel.get("rev") or release_rev(rel)
+    rel["rev"] = rev
+    ctx.log(f"   try {rel['release']}  published {iso(rel['published']) or '(head)'}")
+    verify_provenance(ctx, inp["channel"], rev)
+
+    original = read_pins(ctx)
+    previous = {p["attr"]: p for p in original["pins"] if is_gate_hold(p, name)}
+    pins = {"schema": SCHEMA, "pins": [p for p in original["pins"] if not is_gate_hold(p, name)]}
+    undo = Undo([ctx.path("pins")])
+    try:
+        if previous:
+            ctx.log(c["dim"](f"   without the Gate's Holds first: {', '.join(sorted(previous))}"))
+            write_pins(ctx, pins)
+        holds = []
+        for attempt in range(2):
+            try:
+                new = scan_closure(ctx, inp, base["snap"], (name, rev))
+            except EvalError as ex:
+                ctx.log(c["yellow"](f"   ✗ {ex}"))
+                return {"ok": False, "why": "does not evaluate" + (" with the Holds" if holds else ""), "error": not holds}
+            diff, deny = judge(ctx, gate, inp, base, new)
+            report_diff(ctx, diff, deny)
+            offs = offenders(diff, deny, new["closure"])
+            if not offs and not diff["blocking"]:
+                return {"ok": True, "diff": diff, "holds": holds, "pins": pins,
+                        "sizes": (len(base["closure"]), len(new["closure"]))}
+            what = ", ".join([h["name"] for h in deny] + [f"{r['pname']} {r['cve']}" for r in diff["blocking"]][:5])
+            if attempt:
+                ctx.log(c["red"]("   ✗ still blocked with the Holds applied"))
+                return {"ok": False, "why": f"blocked despite Holds: {what}"}
+            leaves, libs = classify_offenders(ctx, gate, offs, new["closure"])
+            for drv in libs:
+                ctx.log(c["red"](f"   ✗ {store_name(drv)} is a library (other packages in the closure depend on it)"))
+            if libs or not leaves:
+                return {"ok": False, "why": f"blocked: {what}"}
+            holds = sorted(set(leaves.values()))
+            if not auto_hold:
+                ctx.log(c["yellow"](f"   ℹ only leaf packages block: proposed Hold: {', '.join(holds)}"))
+                ctx.log(f"     accept with: {ctx.prog} nixpkgs update {name} --accept-holds")
+                return {"ok": False, "why": f"Hold proposed ({', '.join(holds)}): {what}"}
+            for attr in holds:
+                # an attr that was already held keeps its older revision: the
+                # adopted one is where it was found vulnerable
+                old = previous.get(attr)
+                put_pin(pins, old or {
+                    "input": name, "attr": attr, "mode": "hold", "rev": base["rev"], "narHash": base["narHash"],
+                    "since": ctx.as_of.isoformat(), "reason": f"{GATE_HOLD} blocked in {rel['release']}"})
+            write_pins(ctx, pins)
+            ctx.log(c["yellow"](f"   ℹ only leaf packages block: holding {', '.join(holds)}, re-scanning …"))
+    finally:
+        undo.restore()
+
+
+def search(releases, attempt, skipped):
+    """First release (in the given order) that `attempt` accepts → (release,
+    verdict) or None. Rejected ones are appended to `skipped`."""
+    for rel in releases:
+        verdict = attempt(rel)
+        if verdict["ok"]:
+            return rel, verdict
+        skipped.append({"release": rel["release"], "why": verdict["why"], "error": bool(verdict.get("error"))})
+    return None
+
+
+def parse_iso(s):
+    return None if s is None else datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def adopted_state(locked, prev):
+    """What the Gate last vouched for: (rev, narHash, published floor, drifted).
+
+    A lock that moved outside the Gate is not a baseline — whatever came in with
+    it would count as "carried" and pass — so the Record is used instead."""
+    if not prev:
+        return locked["rev"], locked["narHash"], None, False
+    # an old Fast path record may lack the publish time; its as-of date bounds it
+    floor = parse_iso(prev.get("publishedAt")) or cutoff_for(datetime.date.fromisoformat(prev["asOf"]), 0)
+    return prev["rev"], prev["narHash"], floor, prev["rev"] != locked["rev"]
+
+
+def update_one(ctx, name, args, box):
+    """Returns "current" | "adopted" | "restored" | "blocked" (+ writes when not
+    dry-run)."""
     c = ctx.c
     gate = ctx.gate()
     policy = gate["policy"]
     inp = policy_input(gate, name)
     cooldown = int(policy.get("cooldownDays", 7))
+    urgent_days = policy.get("urgentCooldownDays")
+    limit = int(policy.get("maxCandidates", 5))
+    auto_hold = bool(args.accept_holds or policy.get("autoHold"))
     locked = locked_input(ctx.repo, name)
-    record = read_record(ctx)
-    prev = record["inputs"].get(name)
+    prev = read_record(ctx)["inputs"].get(name)
+    base_rev, base_nar, floor, drifted = adopted_state(locked, prev)
 
     ctx.log(c["bold"](f"→ {name} ({inp['channel']}, cooldown {cooldown}d, as-of {ctx.as_of.isoformat()})"))
-    cand, head, cutoff = find_candidate(inp["channel"], ctx.as_of, cooldown, bool(args.fast_path))
-    rev = cand.get("rev") or release_rev(cand)
+    cutoff = cutoff_for(ctx.as_of, cooldown)
+    releases, head = history_since(inp["channel"], min(floor, cutoff) if floor else cutoff)
+    if args.fast_path:
+        known = next((r for r in releases if r["release"] == head["release"]), None)
+        # The S3 listing can trail channels.nixos.org by a moment; the fast path
+        # means "the head", so trust the redirect.
+        ordinary = [dict(known or {"release": head["release"], "published": None}, rev=head["rev"])]
+        if head["rev"] == base_rev:
+            ordinary = []
+    else:
+        ordinary = candidates_between(releases, floor, cutoff, limit)
+        if floor is None and not ordinary:
+            raise GateError(f"{inp['channel']}: no release published before {cutoff.isoformat()}")
+    urgent = []
+    if urgent_days is not None and not args.fast_path:
+        urgent = candidates_between(releases, max(floor, cutoff) if floor else cutoff,
+                                    cutoff_for(ctx.as_of, int(urgent_days)), limit)
     ctx.log(f"   head      {head['release']}")
-    ctx.log(f"   candidate {cand['release']}  published {iso(cand['published']) or '(head)'}"
-            f"  cutoff {iso(cutoff)}" + (c["yellow"](f"  FAST PATH: {args.fast_path}") if args.fast_path else ""))
-    ctx.log(f"   locked    {locked['rev'][:12]}")
+    ctx.log(f"   adopted   {prev['release'] if prev else base_rev[:12] + ' (no record yet)'}")
+    ctx.log(f"   cutoff    {iso(cutoff)}: {len(ordinary)} newer release(s) past the cooldown"
+            + (f", {len(urgent)} more for urgent fixes" if urgent_days is not None and not args.fast_path else "")
+            + (c["yellow"](f"  FAST PATH: {args.fast_path}") if args.fast_path else ""))
+    if drifted:
+        ctx.log(c["yellow"](f"   ⚠ the lock ({locked['rev'][:12]}) was moved outside the Gate;"
+                            f" comparing against the Record ({base_rev[:12]})"))
 
-    if rev == locked["rev"] and prev and prev.get("rev") == rev:
-        ctx.log(c["green"]("   ✓ already on the candidate"))
+    if not prev and ordinary:
+        rel = ordinary[0]
+        rel["rev"] = rel.get("rev") or release_rev(rel)
+        if rel["rev"] == locked["rev"]:
+            verify_provenance(ctx, inp["channel"], rel["rev"])
+            entry = record_entry(ctx, inp, rel, locked["narHash"], cooldown, cutoff, args, locked["rev"])
+            entry["scan"] = {"skipped": "candidate equals the locked revision (first record)"}
+            if args.dry_run:
+                ctx.log(c["cyan"]("   (dry run) would record the locked revision as gate-adopted"))
+            else:
+                save_record(ctx, name, entry)
+                ctx.log(c["green"]("   ✓ recorded (lock unchanged)"))
+            return "adopted"
+
+    if not ordinary and not urgent:
+        if drifted:
+            return restore_lock(ctx, name, prev, args)
+        ctx.log(c["green"]("   ✓ nothing newer to consider"))
         return "current"
-    if prev and prev.get("publishedAt") and cand["published"] and iso(cand["published"]) < prev["publishedAt"]:
-        ctx.log(c["yellow"]("   ℹ the candidate is older than the recorded revision (rollback)"))
 
+    if box.get("snap") is None:
+        box["snap"] = (load_snapshot(args.nvd_snapshot) if args.nvd_snapshot
+                       else fetch_snapshot(ctx, ctx.as_of))
+        box["scanner"] = vulnix_version(ctx)
+        box["advisories"] = load_advisories(box["snap"])
+    snap = box["snap"]
+    ctx.log(c["dim"]("   baseline (adopted revision)"))
+    base = scan_closure(ctx, inp, snap, (name, base_rev) if drifted else None)
+    base.update(rev=base_rev, narHash=base_nar, snap=snap, advisories=box["advisories"])
+
+    def attempt(rel):
+        return try_release(ctx, gate, inp, name, rel, base, auto_hold)
+
+    skipped, fixes = [], []
+    chosen = search(ordinary, attempt, skipped)
+
+    # Known-exploited CVEs left after the ordinary choice: is there a younger
+    # release without them?
+    standing = chosen[1]["diff"] if chosen else judge(ctx, gate, inp, base, base)[0]
+    exploited = set(standing["exploited"])
+    if exploited and urgent:
+        ctx.log(c["yellow"](f"   ⚠ known exploited: {', '.join(f'{p} {v}' for p, v in sorted(exploited))}"
+                            f" — looking for a fix past {urgent_days}d"))
+
+        def attempt_urgent(rel):
+            verdict = attempt(rel)
+            if verdict["ok"] and not exploited - set(verdict["diff"]["exploited"]):
+                return {"ok": False, "why": "does not fix a known-exploited CVE"}
+            return verdict
+
+        found = search(urgent, attempt_urgent, skipped)
+        if found:
+            chosen = found
+            fixes = [f"{p} {v}" for p, v in sorted(exploited - set(found[1]["diff"]["exploited"]))]
+            ctx.log(c["yellow"](f"   ℹ urgent fix, cooldown shortened to {urgent_days}d: {', '.join(fixes)}"))
+        else:
+            ctx.log(c["yellow"]("   ℹ no younger release both fixes it and passes"))
+
+    if not chosen:
+        rejected = skipped[: len(ordinary)]
+        for s in rejected:
+            ctx.log(c["red"](f"   ✗ {s['release']}: {s['why']}"))
+        if drifted:
+            restore_lock(ctx, name, prev, args)
+        if not rejected:
+            return "restored" if drifted else "current"
+        if all(s["error"] for s in rejected):
+            raise GateError("no candidate evaluates")
+        ctx.log(c["red"](f"   ✗ {name}: every candidate refused — stay on the adopted revision, wait for a fix,"
+                         " or add a policy ignore with a reason"))
+        return "blocked"
+
+    rel, verdict = chosen
+    rev = rel["rev"]
+    diff = verdict["diff"]
     nar_hash = prefetch(ctx, rev)
-    entry = {
+    used_days = int(urgent_days) if fixes else cooldown
+    entry = record_entry(ctx, inp, rel, nar_hash, used_days, cutoff_for(ctx.as_of, used_days), args, base_rev)
+    entry["holdsAdded"] = verdict["holds"]
+    entry["urgentFixes"] = fixes
+    entry["skipped"] = [{"release": s["release"], "why": s["why"]} for s in skipped]
+    entry["scan"] = {
+        "scanner": box["scanner"],
+        "nvdSnapshot": {k: snap[k] for k in ("id", "files", "source")},
+        "targets": inp["targets"],
+        "minCvss": float(policy.get("minCvss", 7.0)),
+        "closureSize": {"locked": verdict["sizes"][0], "candidate": verdict["sizes"][1]},
+        "carried": diff["carried"],
+        "fixed": diff["fixed"],
+        "knownExploited": [f"{p} {v}" for p, v in diff["exploited"]],
+        "newBelowThreshold": short_rows(diff["below"]),
+        "newUnscored": short_rows(diff["unscored"]),
+        "newIgnored": short_rows(diff["ignored"]),
+    }
+    held = f", holding {', '.join(verdict['holds'])}" if verdict["holds"] else ""
+    if args.dry_run:
+        ctx.log(c["cyan"](f"   (dry run) would lock {name} to {rel['release']}{held}"))
+        return "adopted"
+    undo = Undo([ctx.path("pins"), ctx.path("record"), ctx.repo / "flake.lock"])
+    try:
+        if verdict["pins"] != read_pins(ctx):
+            write_pins(ctx, verdict["pins"])
+            stage(ctx, ctx.path("pins"))
+        adopt(ctx, name, rev, nar_hash)
+        save_record(ctx, name, entry)
+    except BaseException:
+        undo.restore()
+        raise
+    ctx.log(c["green"](f"   ✓ {name} → {rel['release']}{held}"))
+    return "adopted"
+
+
+def record_entry(ctx, inp, rel, nar_hash, cooldown, cutoff, args, previous_rev):
+    return {
         "channel": inp["channel"],
-        "release": cand["release"],
-        "rev": rev,
+        "release": rel["release"],
+        "rev": rel["rev"],
         "narHash": nar_hash,
-        "publishedAt": iso(cand["published"]),
+        "publishedAt": iso(rel["published"]),
         "asOf": ctx.as_of.isoformat(),
         "cooldownDays": cooldown,
         "cutoff": iso(cutoff),
         "fastPath": args.fast_path or None,
-        "previousRev": locked["rev"],
+        "previousRev": previous_rev,
         "holdsAdded": [],
     }
 
-    if rev == locked["rev"]:
-        entry["scan"] = {"skipped": "candidate equals the locked revision (first record)"}
-        if args.dry_run:
-            ctx.log(c["cyan"]("   (dry run) would record the locked revision as gate-adopted"))
-            return "adopted"
-        record["inputs"][name] = entry
-        write_json(ctx.path("record"), record)
-        stage(ctx, ctx.path("record"))
-        ctx.log(c["green"]("   ✓ recorded (lock unchanged)"))
-        return "adopted"
 
-    if snapshot_box.get("snap") is None:
-        snapshot_box["snap"] = (load_snapshot(args.nvd_snapshot) if args.nvd_snapshot
-                                else fetch_snapshot(ctx, ctx.as_of))
-        snapshot_box["scanner"] = vulnix_version(ctx)
-    snap = snapshot_box["snap"]
+def save_record(ctx, name, entry):
+    record = read_record(ctx)
+    record["inputs"][name] = entry
+    write_json(ctx.path("record"), record)
+    stage(ctx, ctx.path("record"))
 
-    diff, deny, new_cl, sizes = scan_pair(ctx, gate, inp, name, rev, snap)
-    report_diff(ctx, diff, deny)
-    offs = offenders(diff, deny, new_cl)
 
-    undo = Undo([ctx.path("pins"), ctx.path("record"), ctx.repo / "flake.lock"])
+def restore_lock(ctx, name, prev, args):
+    """Nothing newer passed and the lock is not what the Gate adopted: put the
+    recorded revision back."""
+    if args.dry_run:
+        ctx.log(ctx.c["cyan"](f"   (dry run) would move the lock back to {prev['release']}"))
+        return "restored"
+    undo = Undo([ctx.repo / "flake.lock"])
     try:
-        if offs:
-            leaves, libs = classify_offenders(ctx, gate, offs, new_cl)
-            for drv, attr in libs.items():
-                ctx.log(c["red"](f"   ✗ {store_name(drv)} is a library (other packages in the closure depend on it)"))
-            if libs:
-                ctx.log(c["red"](f"   ✗ {name}: update refused — a held library would mix revisions in its"
-                                 " dependants. Wait for a fix, add a policy ignore with a reason, or"
-                                 " use --fast-path once a fixed revision is out"))
-                return "blocked"
-            holds = sorted(set(leaves.values()))
-            ctx.log(c["yellow"](f"   ℹ only leaf packages block: proposed Hold at {locked['rev'][:12]}: {', '.join(holds)}"))
-            if not args.accept_holds or args.dry_run:
-                ctx.log(f"     accept with: {ctx.prog} nixpkgs update {name} --accept-holds"
-                        + (f" --as-of {ctx.as_of.isoformat()}" if args.as_of else ""))
-                return "blocked"
-            pins = read_pins(ctx)
-            for attr in holds:
-                put_pin(pins, {"input": name, "attr": attr, "mode": "hold", "rev": locked["rev"],
-                               "narHash": locked["narHash"], "since": ctx.as_of.isoformat(),
-                               "reason": f"gate: blocked in {cand['release']}"})
-            write_json(ctx.path("pins"), pins)
-            stage(ctx, ctx.path("pins"))
-            ctx.log(c["dim"]("   re-scanning with the Holds applied …"))
-            diff2, deny2, new_cl, sizes = scan_pair(ctx, gate, inp, name, rev, snap)
-            if offenders(diff2, deny2, new_cl):
-                report_diff(ctx, diff2, deny2)
-                ctx.log(c["red"]("   ✗ still blocked with the Holds applied — reverting"))
-                undo.restore()
-                return "blocked"
-            diff, deny = diff2, deny2
-            entry["holdsAdded"] = holds
-
-        entry["scan"] = {
-            "scanner": snapshot_box["scanner"],
-            "nvdSnapshot": {k: snap[k] for k in ("id", "files", "source")},
-            "targets": inp["targets"],
-            "minCvss": float(policy.get("minCvss", 7.0)),
-            "closureSize": {"locked": sizes[0], "candidate": sizes[1]},
-            "carried": diff["carried"],
-            "newBelowThreshold": short_rows(diff["below"]),
-            "newUnscored": short_rows(diff["unscored"]),
-            "newIgnored": short_rows(diff["ignored"]),
-        }
-        if args.dry_run:
-            ctx.log(c["cyan"](f"   (dry run) would lock {name} to {rev[:12]}"))
-            return "adopted"
-        adopt(ctx, name, rev, nar_hash)
-        record = read_record(ctx)
-        record["inputs"][name] = entry
-        write_json(ctx.path("record"), record)
-        stage(ctx, ctx.path("record"))
-        ctx.log(c["green"](f"   ✓ {name} → {cand['release']}"))
-        return "adopted"
+        adopt(ctx, name, prev["rev"], prev["narHash"])
     except BaseException:
         undo.restore()
         raise
+    ctx.log(ctx.c["green"](f"   ✓ lock moved back to the adopted {prev['release']}"))
+    return "restored"
 
 
 def cmd_update(ctx, args):
@@ -992,7 +1247,7 @@ def status(ctx, as_of=None, network=True):
                          + (f", fast path: {rec['fastPath']}" if rec.get("fastPath") else "") + ")"))
         if network:
             try:
-                cand, hd, _ = find_candidate(inp["channel"], as_of, cooldown, False)
+                cand, hd, _ = find_candidate(inp["channel"], as_of, cooldown)
                 heads[name] = hd
                 row["candidate"] = cand["release"]
                 lines.append(c["dim"](f"    candidate past cooldown: {cand['release']} (published {iso(cand['published'])});"
@@ -1031,13 +1286,13 @@ def add_parsers(sub, common, dirty):
     s.add_argument("--as-of", metavar="DATE")
 
     u = ns.add_parser("update", parents=[common, dirty],
-                      help="adopt the newest release past the cooldown, if the scan allows it")
+                      help="adopt the newest release past the cooldown that passes the scan")
     u.add_argument("inputs", nargs="*", metavar="INPUT", help="gated inputs (default: all)")
     u.add_argument("--as-of", metavar="DATE", help="decide as of this UTC date (reproduce a past decision)")
     u.add_argument("--fast-path", metavar="REASON",
                    help="take the channel head, skipping the cooldown (still scanned; reason recorded)")
     u.add_argument("--accept-holds", action="store_true",
-                   help="when only leaf packages block, write the proposed Holds and adopt")
+                   help="when only leaf packages block, write the Holds and adopt (policy autoHold = true: always)")
     u.add_argument("--nvd-snapshot", metavar="ID", help="reuse a cached NVD snapshot instead of fetching")
     u.add_argument("--dry-run", action="store_true", help="decide and scan, write nothing")
 

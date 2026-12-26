@@ -148,17 +148,30 @@ pinned.
 `nix-pins nixpkgs update` replaces `nix flake update` for the nixpkgs inputs
 listed in a policy file. Each decision is reproducible from data:
 
-- **Cooldown**: the candidate is the newest channel release whose publish time
-  (releases.nixos.org) is at or before `as-of 00:00 UTC − cooldownDays`.
-- **Scan diff**: vulnix runs over the locked closure and the candidate's
-  closure against one pinned NVD snapshot. New (pname, CVE) findings at or
-  above `minCvss` block. The snapshot is cached under
-  `~/.cache/nix-pins/nvd/<id>`, and its per-feed sha256 is recorded.
+- **Cooldown**: candidates are the channel releases newer than the adopted one
+  whose publish time (releases.nixos.org) is at or before
+  `as-of 00:00 UTC − cooldownDays`. They are tried newest first (at most
+  `maxCandidates`, default 5) and the first that passes is adopted. The Gate
+  never goes back past the adopted release.
+- **Provenance**: a candidate must be on the official channel branch
+  (GitHub compare API). GitHub also serves commits of forks under
+  `NixOS/nixpkgs/<rev>`, so a revision alone proves nothing.
+- **Scan diff**: vulnix runs over the adopted closure and the candidate's
+  closure against one pinned NVD snapshot. New (pname, CVE) findings block at
+  or above `minCvss`, or at any score when CISA lists the CVE as exploited (KEV,
+  part of the NVD feeds). CVSS v4 is used when there is no v3 score. The
+  snapshot is cached under `~/.cache/nix-pins/nvd/<id>`, and its per-feed sha256
+  is recorded. A lock that was moved outside the Gate is not used as the
+  baseline; the Record is.
+- **Urgent fixes** (`urgentCooldownDays`, off by default): when a KEV CVE would
+  remain, a release past this shorter cooldown that no longer has it is taken,
+  if it passes the same checks.
 - **Denylist**: an overlay turns a matching attr into an evaluation error, and
   the closure is also checked by name.
 - **Holds / Latest Pins**: a single top-level attr can be taken from an exact
-  older revision (a Hold, proposed when only leaf packages block) or from the
-  channel head (a Latest Pin, explicit opt-in). Both are stored as pure data
+  older revision (a Hold, when only leaf packages block; written with
+  `--accept-holds` or `autoHold = true`, and dropped by the Gate once it is no
+  longer needed) or from the channel head (a Latest Pin, explicit opt-in). Both are stored as pure data
   (`rev` + `narHash`, read with `fetchTree`).
 - **Record**: the adopted revision and everything that went into the
   decision. `check` reports a lock that does not match the Record.
@@ -167,7 +180,7 @@ Wire it with:
 
 ```nix
 nixpkgsGate = {
-  policy = ./nix-pins/nixpkgs-policy.nix; # { cooldownDays; minCvss; inputs.<name> = { channel; platform; targets; }; denylist; ignore; }
+  policy = ./nix-pins/nixpkgs-policy.nix; # { cooldownDays; minCvss; maxCandidates; autoHold; urgentCooldownDays; inputs.<name> = { channel; platform; targets; }; denylist; ignore; }
   pins = ./nix-pins/nixpkgs-pins.json;
   record = ./nix-pins/nixpkgs-record.json;
 };
