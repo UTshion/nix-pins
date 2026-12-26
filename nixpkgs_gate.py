@@ -285,13 +285,15 @@ def is_leaf(drv, referrers, aggregators):
 class Ctx:
     """What the Gate borrows from the nix-pins CLI (repo, output, evaluation)."""
 
-    def __init__(self, repo, prog, run, flake_eval, flake_attr, colors, log=print):
+    def __init__(self, repo, prog, run, flake_eval, flake_attr, colors, *, busy, step, log=print):
         self.repo = Path(repo)
         self.prog = prog
         self.run = run
         self.flake_eval = flake_eval
         self.flake_attr = flake_attr
         self.c = colors  # dict: red/green/yellow/cyan/dim/bold → fn
+        self.busy = busy  # busy(kind, label, total=None): progress line while something slow runs
+        self.step = step  # step(kind, label): the same, and the label stays, with the time it took
         self.log = log
         self._gate = None
 
@@ -410,7 +412,8 @@ def verify_provenance(ctx, channel, rev):
     from GitHub means no adoption."""
     path = f"repos/NixOS/nixpkgs/compare/{channel}...{rev}?per_page=1"
     if shutil.which("gh"):
-        p = ctx.run(["gh", "api", path, "--jq", ".status"], check=False)
+        p = ctx.run(["gh", "api", path, "--jq", ".status"], check=False,
+                    waiting=("connecting", f"Checking that {rev[:12]} is on {channel}"))
         if p.returncode != 0:
             raise GateError(f"cannot verify that {rev[:12]} is on {channel}: {p.stderr.strip()[-500:]}")
         got = p.stdout.strip()
@@ -421,9 +424,14 @@ def verify_provenance(ctx, channel, rev):
         raise GateError(f"{rev} is not on the official {channel} branch (compare: {got!r}) — refusing it")
 
 
-def history_since(channel, since):
+def history_since(ctx, channel, since):
     """Releases of the channel reaching back to at least `since`, across the
     series boundary (27.05 → 26.11) when needed."""
+    with ctx.busy("searching", f"Looking up {channel} releases"):
+        return _history_since(channel, since)
+
+
+def _history_since(channel, since):
     head_release, head_rev = channel_head(channel)
     _, ver = series_of(head_release)
     releases = list_series(channel, ver)
@@ -435,11 +443,11 @@ def history_since(channel, since):
     return releases, {"release": head_release, "rev": head_rev}
 
 
-def find_candidate(channel, as_of, cooldown):
+def find_candidate(ctx, channel, as_of, cooldown):
     """(candidate, head, cutoff) for the dashboard: the newest release past the
     cooldown, whether or not it would pass the scan."""
     cutoff = cutoff_for(as_of, cooldown)
-    releases, head = history_since(channel, cutoff)
+    releases, head = history_since(ctx, channel, cutoff)
     cand = choose_candidate(releases, cutoff)
     if cand is None:
         raise GateError(f"{channel}: no release published before {cutoff.isoformat()}")
@@ -459,7 +467,8 @@ def locked_input(repo, name):
 
 
 def prefetch(ctx, rev):
-    p = ctx.run(["nix", "flake", "prefetch", "--json", f"github:NixOS/nixpkgs/{rev}"], check=False)
+    p = ctx.run(["nix", "flake", "prefetch", "--json", f"github:NixOS/nixpkgs/{rev}"], check=False,
+                waiting=("installing", f"Fetching nixpkgs {rev[:12]}"))
     if p.returncode != 0:
         raise GateError(f"nix flake prefetch github:NixOS/nixpkgs/{rev} failed:\n{p.stderr.strip()[-1500:]}")
     return json.loads(p.stdout)["hash"]
@@ -469,7 +478,7 @@ def target_drv(ctx, target, override=None):
     cmd = ["nix", "eval", "--raw", f".#{target}.drvPath"]
     if override:
         cmd += ["--override-input", override[0], f"github:NixOS/nixpkgs/{override[1]}"]
-    p = ctx.run(cmd, check=False)
+    p = ctx.run(cmd, check=False, waiting=("reading", f"Evaluating {target}"))
     if p.returncode != 0:
         raise EvalError(f"evaluating {target}{' with ' + override[0] + '@' + override[1][:12] if override else ''} failed:\n"
                         + p.stderr.strip()[-2500:])
@@ -477,7 +486,8 @@ def target_drv(ctx, target, override=None):
 
 
 def closure(ctx, drvs):
-    p = ctx.run(["nix-store", "--query", "--requisites", *drvs])
+    p = ctx.run(["nix-store", "--query", "--requisites", *drvs],
+                waiting=("reading", "Listing the closure"))
     return sorted({line for line in p.stdout.split() if line.endswith(".drv")})
 
 
@@ -518,11 +528,14 @@ def fetch_snapshot(ctx, as_of):
         fn = f"nvdcve-2.0-{name}.json.gz"
         body, _ = http_get(NVD_MIRROR + fn)
         (tmp / "feeds" / fn).write_bytes(body)
+        line.advance()
         return name, hashlib.sha256(body).hexdigest()
 
-    ctx.log(ctx.c["dim"](f"   fetching NVD feeds ({', '.join(nvd_feed_names(as_of))}) …"))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        for name, digest in pool.map(get, nvd_feed_names(as_of)):
+    feeds = nvd_feed_names(as_of)
+    ctx.log(ctx.c["dim"](f"   fetching NVD feeds ({', '.join(feeds)}) …"))
+    with ctx.busy("installing", "Downloading NVD feeds", total=len(feeds)) as line, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for name, digest in pool.map(get, feeds):
             files[name] = digest
     digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:16]
     sid = f"{datetime.datetime.now(datetime.timezone.utc).date().isoformat()}-{digest}"
@@ -718,8 +731,8 @@ def denylist_for(gate, platform):
 def eval_targets(ctx, inp, override=None):
     drvs = []
     for t in inp["targets"]:
-        ctx.log(ctx.c["dim"](f"   eval {t}" + (f" @ {override[1][:12]}" if override else " @ locked")))
-        drvs.append(target_drv(ctx, t, override))
+        with ctx.step("reading", f"eval {t} @ {override[1][:12] if override else 'locked'}"):
+            drvs.append(target_drv(ctx, t, override))
     return drvs
 
 
@@ -734,8 +747,7 @@ def scan_closure(ctx, inp, snap, override=None):
     derivation closure → {"scan", "closure"}."""
     drvs = eval_targets(ctx, inp, override)
     cl = closure(ctx, drvs)
-    ctx.log(ctx.c["dim"](f"   vulnix: {len(cl)} derivations …"))
-    with SnapshotMirror(snap) as mirror:
+    with ctx.step("testing", f"vulnix: {len(cl)} derivations"), SnapshotMirror(snap) as mirror:
         scan = vulnix_scan(ctx, snap, mirror, drvs)
     if len(cl) > 1000 and not scan:
         # thousands of derivations and not one CPE match means the scan did not
@@ -794,7 +806,8 @@ def report_diff(ctx, diff, deny):
 
 
 def adopt(ctx, name, rev, nar_hash):
-    p = ctx.run(["nix", "flake", "lock", "--override-input", name, f"github:NixOS/nixpkgs/{rev}"], check=False)
+    p = ctx.run(["nix", "flake", "lock", "--override-input", name, f"github:NixOS/nixpkgs/{rev}"], check=False,
+                waiting=("installing", f"Locking {name}"))
     if p.returncode != 0:
         raise GateError(f"nix flake lock --override-input {name} failed:\n{p.stderr.strip()[-1500:]}")
     got = locked_input(ctx.repo, name)
@@ -922,7 +935,7 @@ def update_one(ctx, name, args, box):
 
     ctx.log(c["bold"](f"→ {name} ({inp['channel']}, cooldown {cooldown}d, as-of {ctx.as_of.isoformat()})"))
     cutoff = cutoff_for(ctx.as_of, cooldown)
-    releases, head = history_since(inp["channel"], min(floor, cutoff) if floor else cutoff)
+    releases, head = history_since(ctx, inp["channel"], min(floor, cutoff) if floor else cutoff)
     if args.fast_path:
         known = next((r for r in releases if r["release"] == head["release"]), None)
         # The S3 listing can trail channels.nixos.org by a moment; the fast path
@@ -971,7 +984,8 @@ def update_one(ctx, name, args, box):
         box["snap"] = (load_snapshot(args.nvd_snapshot) if args.nvd_snapshot
                        else fetch_snapshot(ctx, ctx.as_of))
         box["scanner"] = vulnix_version(ctx)
-        box["advisories"] = load_advisories(box["snap"])
+        with ctx.busy("reading", "Reading the advisories"):
+            box["advisories"] = load_advisories(box["snap"])
     snap = box["snap"]
     ctx.log(c["dim"]("   baseline (adopted revision)"))
     base = scan_closure(ctx, inp, snap, (name, base_rev) if drifted else None)
@@ -1247,7 +1261,7 @@ def status(ctx, as_of=None, network=True):
                          + (f", fast path: {rec['fastPath']}" if rec.get("fastPath") else "") + ")"))
         if network:
             try:
-                cand, hd, _ = find_candidate(inp["channel"], as_of, cooldown)
+                cand, hd, _ = find_candidate(ctx, inp["channel"], as_of, cooldown)
                 heads[name] = hd
                 row["candidate"] = cand["release"]
                 lines.append(c["dim"](f"    candidate past cooldown: {cand['release']} (published {iso(cand['published'])});"

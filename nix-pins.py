@@ -49,6 +49,7 @@ GitHub API when available (falls back to plain HTTPS, honoring $GITHUB_TOKEN).
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import datetime
 import difflib
 import json
@@ -68,6 +69,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import nixpkgs_gate  # noqa: E402  (ships next to this script)
+from progress import Progress, animated  # noqa: E402
 
 def find_repo():
     """$NIX_PINS_REPO, else the nearest flake at or above the working directory."""
@@ -97,6 +99,7 @@ MIRRORS = {
 HTTP_TIMEOUT = 20
 HTTP_ATTEMPTS = 3
 USE_COLOR = True
+LINE_COLOR = True  # the same for the progress line on stderr
 
 # `source = "cmd:..."` runs a shell command out of the manifest, so it is opt-in.
 ALLOW_CMD = False
@@ -160,8 +163,45 @@ def current_system():
     return f"{arch}-{osname}"
 
 
-def run(cmd, check=True, timeout=None):
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=REPO)
+_line = None  # the Progress on the screen, if any
+
+
+@contextlib.contextmanager
+def busy(kind, label, total=None, keep=False):
+    """Show that something slow is running (stderr, terminals only — progress.py).
+
+    One line at a time: inside another `busy`, only the detail of the outer line
+    changes, so only the outermost one may count. `keep`: see `step`.
+    """
+    global _line
+    if _line is not None:
+        _line.note(label)
+        yield _line
+        return
+    _line = Progress(kind, label, total, keep=keep)
+    _line.colour = _line.colour and LINE_COLOR
+    try:
+        with _line:
+            yield _line
+    finally:
+        _line = None
+
+
+@contextlib.contextmanager
+def step(kind, label):
+    """`busy` for one step of a longer job. On a terminal it leaves `✔ label  12.3s`
+    (or ✖) behind; elsewhere the label is printed once, as a plain log line."""
+    keep = _line is None and sys.stdout.isatty() and animated(sys.stderr)
+    if not keep:
+        print(dim(f"   {label}"))
+    with busy(kind, label, keep=keep) as line:
+        yield line
+
+
+def run(cmd, check=True, timeout=None, waiting=None):
+    """`waiting`: (kind, label) of the progress line for a command that takes a while."""
+    with busy(*waiting) if waiting else contextlib.nullcontext():
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=REPO)
     if check and p.returncode != 0:
         raise RuntimeError(
             f"command failed ({p.returncode}): {' '.join(map(shlex.quote, cmd))}\n"
@@ -216,7 +256,7 @@ def flake_eval(attrpath, raw=False, apply=None):
     cmd = ["nix", "eval", mode, f".#{attrpath}"]
     if apply:
         cmd += ["--apply", apply]
-    p = run(cmd, check=False)
+    p = run(cmd, check=False, waiting=("reading", f"Evaluating .#{attrpath}"))
     if p.returncode != 0:
         raise RuntimeError(f"nix eval .#{attrpath} failed:\n{p.stderr.strip()[-2000:]}")
     return p.stdout.strip() if raw else json.loads(p.stdout)
@@ -245,6 +285,7 @@ def gate_ctx():
     return nixpkgs_gate.Ctx(
         REPO, PROG, run, flake_eval, flake_attr,
         {"red": red, "green": green, "yellow": yellow, "cyan": cyan, "dim": dim, "bold": bold},
+        busy=busy, step=step,
     )
 
 
@@ -281,14 +322,16 @@ def installed_map():
     of killing the whole column. Host names are forced without their values."""
     hosts = flake_eval(flake_attr("nix-pins", "installed"), apply="builtins.attrNames")
     out = {}
-    for host in hosts:
-        try:
-            out[host] = flake_eval(flake_attr("nix-pins", "installed", host))
-        except RuntimeError as ex:
-            tail = str(ex).strip().splitlines()[-1] if str(ex).strip() else "?"
-            print(yellow(f"warning: installed check failed for host {host} — the host itself"
-                         f" may not evaluate ({tail})"), file=sys.stderr)
-            out[host] = {}
+    with busy("reading", "Evaluating hosts", total=len(hosts)) as line:
+        for host in hosts:
+            try:
+                out[host] = flake_eval(flake_attr("nix-pins", "installed", host))
+            except RuntimeError as ex:
+                tail = str(ex).strip().splitlines()[-1] if str(ex).strip() else "?"
+                line.say(yellow(f"warning: installed check failed for host {host} — the host itself"
+                                f" may not evaluate ({tail})"), file=sys.stderr)
+                out[host] = {}
+            line.advance()
     return out
 
 
@@ -464,6 +507,7 @@ def flake_input_path(name):
         p = run(
             ["nix", "eval", "--impure", "--raw", "--expr",
              f'(builtins.getFlake "git+file://{REPO}").inputs.{name}.outPath'],
+            waiting=("reading", f"Locating the {name} input"),
         )
         _flake_input_paths[name] = Path(p.stdout.strip())
     return _flake_input_paths[name]
@@ -651,6 +695,16 @@ def compare_versions(a, b):
 RETRY_CODES = {403, 429, 500, 502, 503, 504}
 
 
+def pause(seconds, why):
+    """Wait before a retry, and say so on the progress line: a lookup that sits
+    out a rate limit looks stuck otherwise."""
+    if _line is None:
+        time.sleep(seconds)
+        return
+    with _line.waiting(f"{why}, retrying in {seconds:.0f}s"):
+        time.sleep(seconds)
+
+
 def http_json(url):
     """GET + parse JSON, retrying rate limits and transient 5xx with backoff.
 
@@ -674,7 +728,7 @@ def http_json(url):
                 delay = float(after) if after else 0.0
             except ValueError:
                 delay = 0.0
-            time.sleep(min(delay or 2.0**attempt, 15))
+            pause(min(delay or 2.0**attempt, 15), "rate limited" if ex.code in (403, 429) else f"HTTP {ex.code}")
         except (urllib.error.URLError, TimeoutError):
             if last:
                 raise
@@ -774,6 +828,7 @@ def build_entry_drv(entry, system):
         ["nix", "build", "--no-link",
          f".#{flake_attr('nix-pins', 'drv', entry['name'], system)}"],
         check=False,
+        waiting=("compiling", f"Building {entry['name']}"),
     )
 
 
@@ -795,7 +850,8 @@ def prefetch(entry, src_info, verified):
     scheme = (entry.get("source") or ":").split(":", 1)[0]
     if src_info.get("rev") and scheme == "github":
         owner_repo = entry["source"].split(":", 1)[1]
-        p = run(["nix", "flake", "prefetch", "--json", f"github:{owner_repo}/{src_info['rev']}"])
+        p = run(["nix", "flake", "prefetch", "--json", f"github:{owner_repo}/{src_info['rev']}"],
+                waiting=("installing", f"Fetching {owner_repo}"))
         j = json.loads(p.stdout)
         return j.get("hash") or j["locked"]["narHash"]
     urls = [expand_mirror(u) for u in src_info["urls"] if not u.startswith("mirror://")
@@ -818,7 +874,7 @@ def prefetch(entry, src_info, verified):
         cmd += ["--name", src_info["name"]]
     last_err = ""
     for u in urls:
-        p = run(cmd + [u], check=False)
+        p = run(cmd + [u], check=False, waiting=("installing", f"Fetching {entry['name']}"))
         if p.returncode == 0:
             return json.loads(p.stdout)["hash"]
         last_err = p.stderr
@@ -853,14 +909,20 @@ def build_rows(entries):
         rows.append(row)
 
     # upstream lookups in parallel
+    looked_up = [r for r in rows if r["entry"].get("source")]
+
     def fetch(row):
+        line.note(row["name"])
         try:
             return upstream_latest(row["entry"]), None
         except Exception as ex:  # noqa: BLE001 — record and keep going
             return None, f"upstream lookup failed: {ex}"
+        finally:
+            line.advance()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futs = {pool.submit(fetch, r): r for r in rows if r["entry"].get("source")}
+    with busy("searching", "Checking upstream versions", total=len(looked_up)) as line, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = {pool.submit(fetch, r): r for r in looked_up}
         for fut, r in futs.items():
             latest, err = fut.result()
             r["latest"] = latest
@@ -1044,13 +1106,17 @@ def build_cask_rows(entries):
         base_map = {}
 
     def fetch(t):
+        line.note(t)
         try:
             return t, live_cask(t), None
         except Exception as ex:  # noqa: BLE001
             return t, None, str(ex)
+        finally:
+            line.advance()
 
     rows = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with busy("searching", "Checking casks", total=len(tokens)) as line, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         for t, live, err in pool.map(fetch, tokens):
             base = base_map.get(t, {}).get("version")
             row = {
@@ -1343,7 +1409,8 @@ def update_release_json_input(entry, args, target_version=None, from_all=False):
     print(f"→ {name}: `nix flake lock --update-input {name}` ({current} → {bold(latest)})")
     if major:
         print(yellow(f"   note: this is a major version bump ({current} → {latest})"))
-    p = run(["nix", "flake", "lock", "--update-input", name], check=False)
+    p = run(["nix", "flake", "lock", "--update-input", name], check=False,
+            waiting=("installing", f"Updating the {name} input"))
     if p.returncode != 0:
         print(red(f"✗ {name}: flake lock update failed:\n{p.stderr.strip()[-800:]}"))
         return False
@@ -1365,7 +1432,8 @@ def update_release_json_input(entry, args, target_version=None, from_all=False):
         print(yellow(f"   build not verified: {name} targets {', '.join(systems)}, this host is {current_system()}"))
     else:
         print(f"   verifying: nix build .#{name} …")
-        p = run(["nix", "build", f".#{name}", "--no-link"], check=False)
+        p = run(["nix", "build", f".#{name}", "--no-link"], check=False,
+                waiting=("compiling", f"Building {name}"))
         if p.returncode != 0:
             print(red(f"✗ {name}: build failed:\n{p.stderr.strip()[-1500:]}"))
             return False
@@ -1594,6 +1662,7 @@ def build_cask(token):
         ["nix", "build", "--no-link",
          f".#{flake_attr('nix-pins', 'casks', token)}"],
         check=False,
+        waiting=("compiling", f"Building brewCasks.{token}"),
     )
 
 
@@ -1928,7 +1997,8 @@ def cmd_sync(args):
             ok = toggle_entry(by_name[a["name"]], enable=False) and ok
         elif a["kind"] == "input":
             print("→ brew-api input を更新中…")
-            pr = run(["nix", "flake", "lock", "--update-input", brew_api_input()], check=False)
+            pr = run(["nix", "flake", "lock", "--update-input", brew_api_input()], check=False,
+                     waiting=("installing", "Updating the brew-api input"))
             if pr.returncode == 0:
                 print(green("✓ brew-api input updated ")
                       + dim("(全 cask の base が動いた — check で Auto Pin の DROP? を確認)"))
@@ -1940,7 +2010,7 @@ def cmd_sync(args):
 
 
 def main():
-    global USE_COLOR, ALLOW_CMD
+    global USE_COLOR, LINE_COLOR, ALLOW_CMD
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     common.add_argument("--allow-cmd-sources", action="store_true",
@@ -2001,6 +2071,7 @@ def main():
     argv = sys.argv[1:] or ["check"]
     args = parser.parse_args(argv)
     USE_COLOR = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+    LINE_COLOR = not args.no_color
     ALLOW_CMD = args.allow_cmd_sources
 
     try:

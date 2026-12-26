@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests
 """
 
+import contextlib
 import datetime
 import gzip
 import json
@@ -19,6 +20,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import nixpkgs_gate as g  # noqa: E402
 
 UTC = datetime.timezone.utc
+
+
+def quiet(*_a, **_k):
+    """In place of the CLI's progress line."""
+    return contextlib.nullcontext()
 
 
 def rel(name, ts):
@@ -234,14 +240,14 @@ class Update(unittest.TestCase):
                                              "nvd_snapshot": None}, **kw))
         run = lambda cmd, check=True, **_: subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True)  # noqa: E731
         ctx = g.Ctx(self.repo, "nix-pins", run, None, None, dict.fromkeys(
-            ("red", "green", "yellow", "cyan", "dim", "bold"), str), self.log.append)
+            ("red", "green", "yellow", "cyan", "dim", "bold"), str), busy=quiet, step=quiet, log=self.log.append)
         ctx.as_of = self.AS_OF
         ctx._gate = {"policy": self.policy, "layout": {"pins": "pins.json", "record": "record.json"}}
         box = {"snap": {"id": "s", "files": {}, "source": "x"}, "scanner": "v",
                "advisories": {"scores": {}, "kev": self.kev}}
         with mock.patch.multiple(
                 g, scan_closure=self.scan, verify_provenance=self.provenance,
-                history_since=lambda ch, since: (self.releases, {"release": self.releases[-1]["release"], "rev": "d" * 40}),
+                history_since=lambda ctx, ch, since: (self.releases, {"release": self.releases[-1]["release"], "rev": "d" * 40}),
                 release_rev=lambda r: r["short"][0] * 40, prefetch=lambda ctx, rev: "n-" + rev[0],
                 adopt=lambda ctx, name, rev, nar: self.lock(rev),
                 referrers_in=lambda ctx, drv, cl: ["/nix/store/z-app-1.drv"] if drv in self.libs else []):
