@@ -64,6 +64,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from lang import L
+
 SCHEMA = 1
 S3_BUCKET = "https://nix-releases.s3.amazonaws.com/"
 RELEASES = "https://releases.nixos.org/"
@@ -134,7 +136,7 @@ def series_of(release):
     """nixos-27.05pre1143916.23bf3288d87f → ("nixos", "27.05")."""
     m = RELEASE_RX.match(release)
     if not m:
-        raise GateError(f"unrecognised channel release name {release!r}")
+        raise GateError(L(f"unrecognised channel release name {release!r}", f"チャネルのリリース名として読めません: {release!r}"))
     return m["base"], m["ver"]
 
 
@@ -301,7 +303,8 @@ class Ctx:
         if self._gate is None:
             g = self.flake_eval(self.flake_attr("nix-pins", "gate"))
             if g is None:
-                raise GateError("this flake does not configure the nixpkgs Gate (mkNixPins nixpkgsGate)")
+                raise GateError(L("this flake does not configure the nixpkgs Gate (mkNixPins nixpkgsGate)",
+                                  "この flake には nixpkgs Gate の設定がありません（mkNixPins の nixpkgsGate）"))
             self._gate = g
         return self._gate
 
@@ -347,7 +350,8 @@ def channel_prefix(channel, ver):
     m = re.fullmatch(r"nixos-(\d+\.\d+)", channel)
     if m:
         return f"nixos/{m[1]}/nixos-{ver}"
-    raise GateError(f"unsupported channel {channel!r} (nixos-unstable, nixpkgs-unstable, nixos-YY.MM)")
+    raise GateError(L(f"unsupported channel {channel!r} (nixos-unstable, nixpkgs-unstable, nixos-YY.MM)",
+                      f"対応していないチャネルです: {channel!r}（使える値: nixos-unstable, nixpkgs-unstable, nixos-YY.MM）"))
 
 
 def channel_head(channel):
@@ -357,7 +361,7 @@ def channel_head(channel):
     release = final.rstrip("/").split("/")[-2]
     rev = body.decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}", rev):
-        raise GateError(f"{channel}: unexpected git-revision {rev!r}")
+        raise GateError(L(f"{channel}: unexpected git-revision {rev!r}", f"{channel}: git-revision が想定外の値です: {rev!r}"))
     series_of(release)
     return release, rev
 
@@ -403,7 +407,8 @@ def release_rev(rel):
     body, _ = http_get(f"{RELEASES}{rel['key']}/git-revision")
     rev = body.decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}", rev) or not rev.startswith(rel["short"]):
-        raise GateError(f"{rel['release']}: git-revision {rev!r} does not match the release name")
+        raise GateError(L(f"{rel['release']}: git-revision {rev!r} does not match the release name",
+                          f"{rel['release']}: git-revision の {rev!r} がリリース名と一致しません"))
     return rev
 
 
@@ -413,21 +418,24 @@ def verify_provenance(ctx, channel, rev):
     path = f"repos/NixOS/nixpkgs/compare/{channel}...{rev}?per_page=1"
     if shutil.which("gh"):
         p = ctx.run(["gh", "api", path, "--jq", ".status"], check=False,
-                    waiting=("connecting", f"Checking that {rev[:12]} is on {channel}"))
+                    waiting=("connecting", L(f"Checking that {rev[:12]} is on {channel}",
+                                             f"{rev[:12]} が {channel} にあるかを確かめています")))
         if p.returncode != 0:
-            raise GateError(f"cannot verify that {rev[:12]} is on {channel}: {p.stderr.strip()[-500:]}")
+            raise GateError(L(f"cannot verify that {rev[:12]} is on {channel}: {p.stderr.strip()[-500:]}",
+                              f"{rev[:12]} が {channel} にあるかを確かめられません: {p.stderr.strip()[-500:]}"))
         got = p.stdout.strip()
     else:
         body, _ = http_get(GITHUB_API + path)
         got = json.loads(body).get("status")
     if got not in ("behind", "identical"):
-        raise GateError(f"{rev} is not on the official {channel} branch (compare: {got!r}) — refusing it")
+        raise GateError(L(f"{rev} is not on the official {channel} branch (compare: {got!r}) — refusing it",
+                          f"{rev} は公式の {channel} ブランチにありません（compare: {got!r}）。採用しません"))
 
 
 def history_since(ctx, channel, since):
     """Releases of the channel reaching back to at least `since`, across the
     series boundary (27.05 → 26.11) when needed."""
-    with ctx.busy("searching", f"Looking up {channel} releases"):
+    with ctx.busy("searching", L(f"Looking up {channel} releases", f"{channel} のリリースを調べています")):
         return _history_since(channel, since)
 
 
@@ -450,7 +458,8 @@ def find_candidate(ctx, channel, as_of, cooldown):
     releases, head = history_since(ctx, channel, cutoff)
     cand = choose_candidate(releases, cutoff)
     if cand is None:
-        raise GateError(f"{channel}: no release published before {cutoff.isoformat()}")
+        raise GateError(L(f"{channel}: no release published before {cutoff.isoformat()}",
+                          f"{channel}: {cutoff.isoformat()} より前に公開されたリリースがありません"))
     return cand, head, cutoff
 
 
@@ -462,15 +471,17 @@ def locked_input(repo, name):
     nodes = lock["nodes"]
     key = nodes["root"]["inputs"].get(name)
     if not isinstance(key, str):
-        raise GateError(f"flake.lock: root input {name!r} is missing or follows another input")
+        raise GateError(L(f"flake.lock: root input {name!r} is missing or follows another input",
+                          f"flake.lock: ルートの input {name!r} がないか、別の input に従っています"))
     return nodes[key]["locked"]
 
 
 def prefetch(ctx, rev):
     p = ctx.run(["nix", "flake", "prefetch", "--json", f"github:NixOS/nixpkgs/{rev}"], check=False,
-                waiting=("installing", f"Fetching nixpkgs {rev[:12]}"))
+                waiting=("installing", L(f"Fetching nixpkgs {rev[:12]}", f"nixpkgs {rev[:12]} を取得しています")))
     if p.returncode != 0:
-        raise GateError(f"nix flake prefetch github:NixOS/nixpkgs/{rev} failed:\n{p.stderr.strip()[-1500:]}")
+        raise GateError(L(f"nix flake prefetch github:NixOS/nixpkgs/{rev} failed:\n{p.stderr.strip()[-1500:]}",
+                          f"nix flake prefetch github:NixOS/nixpkgs/{rev} に失敗しました:\n{p.stderr.strip()[-1500:]}"))
     return json.loads(p.stdout)["hash"]
 
 
@@ -478,16 +489,17 @@ def target_drv(ctx, target, override=None):
     cmd = ["nix", "eval", "--raw", f".#{target}.drvPath"]
     if override:
         cmd += ["--override-input", override[0], f"github:NixOS/nixpkgs/{override[1]}"]
-    p = ctx.run(cmd, check=False, waiting=("reading", f"Evaluating {target}"))
+    p = ctx.run(cmd, check=False, waiting=("reading", L(f"Evaluating {target}", f"{target} を評価しています")))
     if p.returncode != 0:
-        raise EvalError(f"evaluating {target}{' with ' + override[0] + '@' + override[1][:12] if override else ''} failed:\n"
+        raise EvalError(L(f"evaluating {target}{' with ' + override[0] + '@' + override[1][:12] if override else ''} failed:\n",
+                          f"{target} を{override[0] + '@' + override[1][:12] + ' で' if override else ''}評価できませんでした:\n")
                         + p.stderr.strip()[-2500:])
     return p.stdout.strip()
 
 
 def closure(ctx, drvs):
     p = ctx.run(["nix-store", "--query", "--requisites", *drvs],
-                waiting=("reading", "Listing the closure"))
+                waiting=("reading", L("Listing the closure", "クロージャを調べています")))
     return sorted({line for line in p.stdout.split() if line.endswith(".drv")})
 
 
@@ -532,8 +544,9 @@ def fetch_snapshot(ctx, as_of):
         return name, hashlib.sha256(body).hexdigest()
 
     feeds = nvd_feed_names(as_of)
-    ctx.log(ctx.c["dim"](f"   fetching NVD feeds ({', '.join(feeds)}) …"))
-    with ctx.busy("installing", "Downloading NVD feeds", total=len(feeds)) as line, \
+    ctx.log(ctx.c["dim"](L(f"   fetching NVD feeds ({', '.join(feeds)}) …",
+                           f"   NVD のフィードを取得します（{', '.join(feeds)}）…")))
+    with ctx.busy("installing", L("Downloading NVD feeds", "NVD のフィードを取得しています"), total=len(feeds)) as line, \
             concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         for name, digest in pool.map(get, feeds):
             files[name] = digest
@@ -553,12 +566,14 @@ def load_snapshot(sid):
     d = cache_root() / sid
     meta_path = d / "snapshot.json"
     if not meta_path.exists():
-        raise GateError(f"NVD snapshot {sid} is not in {cache_root()} — it cannot be reproduced here")
+        raise GateError(L(f"NVD snapshot {sid} is not in {cache_root()} — it cannot be reproduced here",
+                          f"NVD のスナップショット {sid} が {cache_root()} にないため、ここでは再現できません"))
     meta = json.loads(meta_path.read_text())
     for name, want in meta["files"].items():
         got = sha256_file(d / "feeds" / f"nvdcve-2.0-{name}.json.gz")
         if got != want:
-            raise GateError(f"NVD snapshot {sid}: {name} sha256 {got} ≠ recorded {want}")
+            raise GateError(L(f"NVD snapshot {sid}: {name} sha256 {got} ≠ recorded {want}",
+                              f"NVD のスナップショット {sid}: {name} の sha256 {got} が記録の {want} と一致しません"))
     return dict(meta, dir=str(d))
 
 
@@ -612,7 +627,8 @@ class SnapshotMirror:
 def vulnix_version(ctx):
     p = ctx.run(["vulnix", "--version"], check=False)
     if p.returncode != 0:
-        raise GateError("vulnix is not on PATH (the nix-pins package wraps it in)")
+        raise GateError(L("vulnix is not on PATH (the nix-pins package wraps it in)",
+                          "vulnix が PATH にありません（nix-pins のパッケージには同梱されています）"))
     return p.stdout.strip()
 
 
@@ -628,7 +644,8 @@ def vulnix_scan(ctx, snapshot, mirror, roots):
                            "--cache-dir", str(Path(snapshot["dir"]) / "vulnix-db"),
                            *roots], check=False)
     if p.returncode not in (0, 1, 2):
-        raise GateError(f"vulnix failed ({p.returncode}):\n{p.stderr.strip()[-2000:]}")
+        raise GateError(L(f"vulnix failed ({p.returncode}):\n{p.stderr.strip()[-2000:]}",
+                          f"vulnix が失敗しました（{p.returncode}）:\n{p.stderr.strip()[-2000:]}"))
     return json.loads(p.stdout or "[]")
 
 
@@ -640,7 +657,8 @@ def read_json(path, empty):
         return empty
     data = json.loads(path.read_text())
     if data.get("schema") != SCHEMA:
-        raise GateError(f"{path.name}: schema {data.get('schema')!r}, expected {SCHEMA}")
+        raise GateError(L(f"{path.name}: schema {data.get('schema')!r}, expected {SCHEMA}",
+                          f"{path.name}: schema が {data.get('schema')!r} です（必要な値は {SCHEMA}）"))
     return data
 
 
@@ -699,7 +717,7 @@ def parse_as_of(s):
     try:
         return datetime.date.fromisoformat(s)
     except ValueError as ex:
-        raise GateError(f"--as-of {s!r}: expected YYYY-MM-DD") from ex
+        raise GateError(L(f"--as-of {s!r}: expected YYYY-MM-DD", f"--as-of {s!r}: YYYY-MM-DD の形で指定してください")) from ex
 
 
 def iso(dt):
@@ -709,11 +727,12 @@ def iso(dt):
 def policy_input(gate, name):
     inputs = gate["policy"].get("inputs") or {}
     if name not in inputs:
-        raise GateError(f"input {name!r} is not gated (policy.inputs: {', '.join(sorted(inputs)) or 'none'})")
+        raise GateError(L(f"input {name!r} is not gated (policy.inputs: {', '.join(sorted(inputs)) or 'none'})",
+                          f"input {name!r} は Gate の対象ではありません（policy.inputs: {', '.join(sorted(inputs)) or 'なし'}）"))
     inp = inputs[name]
     for field in ("channel", "platform", "targets"):
         if not inp.get(field):
-            raise GateError(f"policy.inputs.{name}.{field} is required")
+            raise GateError(L(f"policy.inputs.{name}.{field} is required", f"policy.inputs.{name}.{field} は必須です"))
     return inp
 
 
@@ -722,7 +741,8 @@ def denylist_for(gate, platform):
     for rule in gate["policy"].get("denylist") or []:
         for field in ("attr", "versions", "reason"):
             if not rule.get(field):
-                raise GateError(f"policy.denylist: every rule needs `{field}` ({rule!r})")
+                raise GateError(L(f"policy.denylist: every rule needs `{field}` ({rule!r})",
+                                  f"policy.denylist: どのルールにも `{field}` が必要です（{rule!r}）"))
         if platform in (rule.get("platforms") or [platform]):
             out.append(rule)
     return out
@@ -731,7 +751,8 @@ def denylist_for(gate, platform):
 def eval_targets(ctx, inp, override=None):
     drvs = []
     for t in inp["targets"]:
-        with ctx.step("reading", f"eval {t} @ {override[1][:12] if override else 'locked'}"):
+        with ctx.step("reading", L(f"eval {t} @ {override[1][:12] if override else 'locked'}",
+                                   f"評価 {t} @ {override[1][:12] if override else 'lock の版'}")):
             drvs.append(target_drv(ctx, t, override))
     return drvs
 
@@ -747,12 +768,13 @@ def scan_closure(ctx, inp, snap, override=None):
     derivation closure → {"scan", "closure"}."""
     drvs = eval_targets(ctx, inp, override)
     cl = closure(ctx, drvs)
-    with ctx.step("testing", f"vulnix: {len(cl)} derivations"), SnapshotMirror(snap) as mirror:
+    with ctx.step("testing", L(f"vulnix: {len(cl)} derivations", f"vulnix: {len(cl)} 個の derivation")), SnapshotMirror(snap) as mirror:
         scan = vulnix_scan(ctx, snap, mirror, drvs)
     if len(cl) > 1000 and not scan:
         # thousands of derivations and not one CPE match means the scan did not
         # run, not that the closure is clean — never pass that off as "safe"
-        raise GateError("vulnix reported nothing for a full closure — the scan is not trustworthy")
+        raise GateError(L("vulnix reported nothing for a full closure — the scan is not trustworthy",
+                          "クロージャ全体に対して vulnix が何も報告しませんでした。この検査結果は信用できません"))
     return {"scan": scan, "closure": cl}
 
 
@@ -795,25 +817,31 @@ def report_diff(ctx, diff, deny):
     for h in deny:
         ctx.log(c["red"](f"   ✗ denylist: {h['name']} — {h['reason']}"))
     for r in diff["blocking"]:
-        ctx.log(c["red"](f"   ✗ new {r['cve']} (cvss {r['cvss']}{', known exploited' if r.get('exploited') else ''}) in {r['pname']} {r['version']}"))
+        ctx.log(c["red"](L(f"   ✗ new {r['cve']} (cvss {r['cvss']}{', known exploited' if r.get('exploited') else ''}) in {r['pname']} {r['version']}",
+                           f"   ✗ 新しい {r['cve']}（cvss {r['cvss']}{'、悪用を確認済み' if r.get('exploited') else ''}）: {r['pname']} {r['version']}")))
     if diff["ignored"]:
-        ctx.log(c["dim"](f"   · {len(diff['ignored'])} new finding(s) ignored by policy"))
+        ctx.log(c["dim"](L(f"   · {len(diff['ignored'])} new finding(s) ignored by policy",
+                           f"   · 新しい検出のうち {len(diff['ignored'])} 件は、ポリシーにより無視します")))
     if diff["below"] or diff["unscored"]:
-        ctx.log(c["dim"](f"   · new below threshold: {len(diff['below'])}, unscored: {len(diff['unscored'])}"
-                         " (reported in the record, not blocking)"))
-    ctx.log(c["dim"](f"   · carried over (already in the adopted closure): {diff['carried']};"
-                     f" fixed at or above the threshold: {diff['fixed']}"))
+        ctx.log(c["dim"](L(f"   · new below threshold: {len(diff['below'])}, unscored: {len(diff['unscored'])}"
+                         " (reported in the record, not blocking)",
+                           f"   · しきい値未満の新しい検出: {len(diff['below'])} 件、スコアなし: {len(diff['unscored'])} 件（記録には残しますが、採用は妨げません）")))
+    ctx.log(c["dim"](L(f"   · carried over (already in the adopted closure): {diff['carried']};"
+                     f" fixed at or above the threshold: {diff['fixed']}",
+                       f"   · 引き継ぎ（採用中のクロージャにもあるもの）: {diff['carried']} 件、しきい値以上で直ったもの: {diff['fixed']} 件")))
 
 
 def adopt(ctx, name, rev, nar_hash):
     p = ctx.run(["nix", "flake", "lock", "--override-input", name, f"github:NixOS/nixpkgs/{rev}"], check=False,
-                waiting=("installing", f"Locking {name}"))
+                waiting=("installing", L(f"Locking {name}", f"{name} を lock しています")))
     if p.returncode != 0:
-        raise GateError(f"nix flake lock --override-input {name} failed:\n{p.stderr.strip()[-1500:]}")
+        raise GateError(L(f"nix flake lock --override-input {name} failed:\n{p.stderr.strip()[-1500:]}",
+                          f"nix flake lock --override-input {name} に失敗しました:\n{p.stderr.strip()[-1500:]}"))
     got = locked_input(ctx.repo, name)
     if got.get("rev") != rev or got.get("narHash") != nar_hash:
-        raise GateError(f"flake.lock {name}: locked {got.get('rev')} / {got.get('narHash')},"
-                        f" expected {rev} / {nar_hash}")
+        raise GateError(L(f"flake.lock {name}: locked {got.get('rev')} / {got.get('narHash')},"
+                        f" expected {rev} / {nar_hash}",
+                          f"flake.lock の {name}: lock されたのは {got.get('rev')} / {got.get('narHash')} で、期待した {rev} / {nar_hash} と違います"))
 
 
 GATE_HOLD = "gate:"  # reason prefix of Holds the Gate wrote (and may drop again)
@@ -835,12 +863,14 @@ def write_pins(ctx, pins):
 
 
 def try_release(ctx, gate, inp, name, rel, base, auto_hold):
-    """Judge one release. Returns {"ok", "why", "diff", "sizes", "holds", "pins"};
+    """Judge one release. Returns {"ok", "why", "shown", "diff", "sizes", "holds",
+    "pins"}: `why` goes into the Record, always in English; `shown` is its Japanese.
     leaves the pins file as it found it."""
     c = ctx.c
     rev = rel.get("rev") or release_rev(rel)
     rel["rev"] = rev
-    ctx.log(f"   try {rel['release']}  published {iso(rel['published']) or '(head)'}")
+    ctx.log(L(f"   try {rel['release']}  published {iso(rel['published']) or '(head)'}",
+              f"   試行 {rel['release']}  公開 {iso(rel['published']) or '（head）'}"))
     verify_provenance(ctx, inp["channel"], rev)
 
     original = read_pins(ctx)
@@ -849,7 +879,8 @@ def try_release(ctx, gate, inp, name, rel, base, auto_hold):
     undo = Undo([ctx.path("pins")])
     try:
         if previous:
-            ctx.log(c["dim"](f"   without the Gate's Holds first: {', '.join(sorted(previous))}"))
+            ctx.log(c["dim"](L(f"   without the Gate's Holds first: {', '.join(sorted(previous))}",
+                               f"   まず Gate の Hold なしで試します: {', '.join(sorted(previous))}")))
             write_pins(ctx, pins)
         holds = []
         for attempt in range(2):
@@ -857,7 +888,8 @@ def try_release(ctx, gate, inp, name, rel, base, auto_hold):
                 new = scan_closure(ctx, inp, base["snap"], (name, rev))
             except EvalError as ex:
                 ctx.log(c["yellow"](f"   ✗ {ex}"))
-                return {"ok": False, "why": "does not evaluate" + (" with the Holds" if holds else ""), "error": not holds}
+                return {"ok": False, "why": "does not evaluate" + (" with the Holds" if holds else ""),
+                        "shown": ("Hold を当てると" if holds else "") + "評価できません", "error": not holds}
             diff, deny = judge(ctx, gate, inp, base, new)
             report_diff(ctx, diff, deny)
             offs = offenders(diff, deny, new["closure"])
@@ -866,18 +898,23 @@ def try_release(ctx, gate, inp, name, rel, base, auto_hold):
                         "sizes": (len(base["closure"]), len(new["closure"]))}
             what = ", ".join([h["name"] for h in deny] + [f"{r['pname']} {r['cve']}" for r in diff["blocking"]][:5])
             if attempt:
-                ctx.log(c["red"]("   ✗ still blocked with the Holds applied"))
-                return {"ok": False, "why": f"blocked despite Holds: {what}"}
+                ctx.log(c["red"](L("   ✗ still blocked with the Holds applied", "   ✗ Hold を当てても採用できません")))
+                return {"ok": False, "why": f"blocked despite Holds: {what}",
+                        "shown": f"Hold を当てても採用できません: {what}"}
             leaves, libs = classify_offenders(ctx, gate, offs, new["closure"])
             for drv in libs:
-                ctx.log(c["red"](f"   ✗ {store_name(drv)} is a library (other packages in the closure depend on it)"))
+                ctx.log(c["red"](L(f"   ✗ {store_name(drv)} is a library (other packages in the closure depend on it)",
+                                   f"   ✗ {store_name(drv)} はライブラリです（クロージャ内のほかのパッケージが依存しています）")))
             if libs or not leaves:
-                return {"ok": False, "why": f"blocked: {what}"}
+                return {"ok": False, "why": f"blocked: {what}", "shown": f"採用できません: {what}"}
             holds = sorted(set(leaves.values()))
             if not auto_hold:
-                ctx.log(c["yellow"](f"   ℹ only leaf packages block: proposed Hold: {', '.join(holds)}"))
-                ctx.log(f"     accept with: {ctx.prog} nixpkgs update {name} --accept-holds")
-                return {"ok": False, "why": f"Hold proposed ({', '.join(holds)}): {what}"}
+                ctx.log(c["yellow"](L(f"   ℹ only leaf packages block: proposed Hold: {', '.join(holds)}",
+                                      f"   ℹ 妨げているのは末端のパッケージだけです。Hold の案: {', '.join(holds)}")))
+                ctx.log(L(f"     accept with: {ctx.prog} nixpkgs update {name} --accept-holds",
+                          f"     この案で進めるには: {ctx.prog} nixpkgs update {name} --accept-holds"))
+                return {"ok": False, "why": f"Hold proposed ({', '.join(holds)}): {what}",
+                        "shown": f"Hold の案あり（{', '.join(holds)}）: {what}"}
             for attr in holds:
                 # an attr that was already held keeps its older revision: the
                 # adopted one is where it was found vulnerable
@@ -886,7 +923,8 @@ def try_release(ctx, gate, inp, name, rel, base, auto_hold):
                     "input": name, "attr": attr, "mode": "hold", "rev": base["rev"], "narHash": base["narHash"],
                     "since": ctx.as_of.isoformat(), "reason": f"{GATE_HOLD} blocked in {rel['release']}"})
             write_pins(ctx, pins)
-            ctx.log(c["yellow"](f"   ℹ only leaf packages block: holding {', '.join(holds)}, re-scanning …"))
+            ctx.log(c["yellow"](L(f"   ℹ only leaf packages block: holding {', '.join(holds)}, re-scanning …",
+                                  f"   ℹ 妨げているのは末端のパッケージだけです。{', '.join(holds)} を Hold にして検査し直します …")))
     finally:
         undo.restore()
 
@@ -898,7 +936,8 @@ def search(releases, attempt, skipped):
         verdict = attempt(rel)
         if verdict["ok"]:
             return rel, verdict
-        skipped.append({"release": rel["release"], "why": verdict["why"], "error": bool(verdict.get("error"))})
+        skipped.append({"release": rel["release"], "why": verdict["why"],
+                        "shown": verdict.get("shown", verdict["why"]), "error": bool(verdict.get("error"))})
     return None
 
 
@@ -933,7 +972,8 @@ def update_one(ctx, name, args, box):
     prev = read_record(ctx)["inputs"].get(name)
     base_rev, base_nar, floor, drifted = adopted_state(locked, prev)
 
-    ctx.log(c["bold"](f"→ {name} ({inp['channel']}, cooldown {cooldown}d, as-of {ctx.as_of.isoformat()})"))
+    ctx.log(c["bold"](L(f"→ {name} ({inp['channel']}, cooldown {cooldown}d, as-of {ctx.as_of.isoformat()})",
+                        f"→ {name}（{inp['channel']}、待機 {cooldown} 日、基準日 {ctx.as_of.isoformat()}）")))
     cutoff = cutoff_for(ctx.as_of, cooldown)
     releases, head = history_since(ctx, inp["channel"], min(floor, cutoff) if floor else cutoff)
     if args.fast_path:
@@ -946,19 +986,23 @@ def update_one(ctx, name, args, box):
     else:
         ordinary = candidates_between(releases, floor, cutoff, limit)
         if floor is None and not ordinary:
-            raise GateError(f"{inp['channel']}: no release published before {cutoff.isoformat()}")
+            raise GateError(L(f"{inp['channel']}: no release published before {cutoff.isoformat()}",
+                              f"{inp['channel']}: {cutoff.isoformat()} より前に公開されたリリースがありません"))
     urgent = []
     if urgent_days is not None and not args.fast_path:
         urgent = candidates_between(releases, max(floor, cutoff) if floor else cutoff,
                                     cutoff_for(ctx.as_of, int(urgent_days)), limit)
-    ctx.log(f"   head      {head['release']}")
-    ctx.log(f"   adopted   {prev['release'] if prev else base_rev[:12] + ' (no record yet)'}")
-    ctx.log(f"   cutoff    {iso(cutoff)}: {len(ordinary)} newer release(s) past the cooldown"
-            + (f", {len(urgent)} more for urgent fixes" if urgent_days is not None and not args.fast_path else "")
-            + (c["yellow"](f"  FAST PATH: {args.fast_path}") if args.fast_path else ""))
+    ctx.log(L(f"   head      {head['release']}", f"   head    {head['release']}"))
+    ctx.log(L(f"   adopted   {prev['release'] if prev else base_rev[:12] + ' (no record yet)'}",
+              f"   採用中  {prev['release'] if prev else base_rev[:12] + '（まだ記録なし）'}"))
+    ctx.log(L(f"   cutoff    {iso(cutoff)}: {len(ordinary)} newer release(s) past the cooldown",
+              f"   締切    {iso(cutoff)}: 待機期間を過ぎた新しいリリースは {len(ordinary)} 件")
+            + (L(f", {len(urgent)} more for urgent fixes", f"、緊急の修正用にさらに {len(urgent)} 件") if urgent_days is not None and not args.fast_path else "")
+            + (c["yellow"](L(f"  FAST PATH: {args.fast_path}", f"  Fast path（待機なし）: {args.fast_path}")) if args.fast_path else ""))
     if drifted:
-        ctx.log(c["yellow"](f"   ⚠ the lock ({locked['rev'][:12]}) was moved outside the Gate;"
-                            f" comparing against the Record ({base_rev[:12]})"))
+        ctx.log(c["yellow"](L(f"   ⚠ the lock ({locked['rev'][:12]}) was moved outside the Gate;"
+                            f" comparing against the Record ({base_rev[:12]})",
+                              f"   ⚠ lock（{locked['rev'][:12]}）が Gate の外で変更されています。記録（{base_rev[:12]}）と比べます")))
 
     if not prev and ordinary:
         rel = ordinary[0]
@@ -968,26 +1012,27 @@ def update_one(ctx, name, args, box):
             entry = record_entry(ctx, inp, rel, locked["narHash"], cooldown, cutoff, args, locked["rev"])
             entry["scan"] = {"skipped": "candidate equals the locked revision (first record)"}
             if args.dry_run:
-                ctx.log(c["cyan"]("   (dry run) would record the locked revision as gate-adopted"))
+                ctx.log(c["cyan"](L("   (dry run) would record the locked revision as gate-adopted",
+                                    "   （dry run）lock 中のリビジョンを、Gate で採用したものとして記録します")))
             else:
                 save_record(ctx, name, entry)
-                ctx.log(c["green"]("   ✓ recorded (lock unchanged)"))
+                ctx.log(c["green"](L("   ✓ recorded (lock unchanged)", "   ✓ 記録しました（lock は変わりません）")))
             return "adopted"
 
     if not ordinary and not urgent:
         if drifted:
             return restore_lock(ctx, name, prev, args)
-        ctx.log(c["green"]("   ✓ nothing newer to consider"))
+        ctx.log(c["green"](L("   ✓ nothing newer to consider", "   ✓ 検討する新しいリリースはありません")))
         return "current"
 
     if box.get("snap") is None:
         box["snap"] = (load_snapshot(args.nvd_snapshot) if args.nvd_snapshot
                        else fetch_snapshot(ctx, ctx.as_of))
         box["scanner"] = vulnix_version(ctx)
-        with ctx.busy("reading", "Reading the advisories"):
+        with ctx.busy("reading", L("Reading the advisories", "脆弱性の情報を読んでいます")):
             box["advisories"] = load_advisories(box["snap"])
     snap = box["snap"]
-    ctx.log(c["dim"]("   baseline (adopted revision)"))
+    ctx.log(c["dim"](L("   baseline (adopted revision)", "   比較のもと（採用中のリビジョン）")))
     base = scan_closure(ctx, inp, snap, (name, base_rev) if drifted else None)
     base.update(rev=base_rev, narHash=base_nar, snap=snap, advisories=box["advisories"])
 
@@ -1002,35 +1047,40 @@ def update_one(ctx, name, args, box):
     standing = chosen[1]["diff"] if chosen else judge(ctx, gate, inp, base, base)[0]
     exploited = set(standing["exploited"])
     if exploited and urgent:
-        ctx.log(c["yellow"](f"   ⚠ known exploited: {', '.join(f'{p} {v}' for p, v in sorted(exploited))}"
-                            f" — looking for a fix past {urgent_days}d"))
+        ctx.log(c["yellow"](L(f"   ⚠ known exploited: {', '.join(f'{p} {v}' for p, v in sorted(exploited))}"
+                            f" — looking for a fix past {urgent_days}d",
+                              f"   ⚠ 悪用を確認済み: {', '.join(f'{p} {v}' for p, v in sorted(exploited))}。公開から {urgent_days} 日を過ぎたリリースから修正を探します")))
 
         def attempt_urgent(rel):
             verdict = attempt(rel)
             if verdict["ok"] and not exploited - set(verdict["diff"]["exploited"]):
-                return {"ok": False, "why": "does not fix a known-exploited CVE"}
+                return {"ok": False, "why": "does not fix a known-exploited CVE",
+                        "shown": "悪用を確認済みの CVE が直っていません"}
             return verdict
 
         found = search(urgent, attempt_urgent, skipped)
         if found:
             chosen = found
             fixes = [f"{p} {v}" for p, v in sorted(exploited - set(found[1]["diff"]["exploited"]))]
-            ctx.log(c["yellow"](f"   ℹ urgent fix, cooldown shortened to {urgent_days}d: {', '.join(fixes)}"))
+            ctx.log(c["yellow"](L(f"   ℹ urgent fix, cooldown shortened to {urgent_days}d: {', '.join(fixes)}",
+                                  f"   ℹ 緊急の修正のため、待機期間を {urgent_days} 日に縮めました: {', '.join(fixes)}")))
         else:
-            ctx.log(c["yellow"]("   ℹ no younger release both fixes it and passes"))
+            ctx.log(c["yellow"](L("   ℹ no younger release both fixes it and passes",
+                                  "   ℹ これを直していて検査も通る、より新しいリリースはありません")))
 
     if not chosen:
         rejected = skipped[: len(ordinary)]
         for s in rejected:
-            ctx.log(c["red"](f"   ✗ {s['release']}: {s['why']}"))
+            ctx.log(c["red"](f"   ✗ {s['release']}: {L(s['why'], s['shown'])}"))
         if drifted:
             restore_lock(ctx, name, prev, args)
         if not rejected:
             return "restored" if drifted else "current"
         if all(s["error"] for s in rejected):
-            raise GateError("no candidate evaluates")
-        ctx.log(c["red"](f"   ✗ {name}: every candidate refused — stay on the adopted revision, wait for a fix,"
-                         " or add a policy ignore with a reason"))
+            raise GateError(L("no candidate evaluates", "評価できる候補がありません"))
+        ctx.log(c["red"](L(f"   ✗ {name}: every candidate refused — stay on the adopted revision, wait for a fix,"
+                         " or add a policy ignore with a reason",
+                           f"   ✗ {name}: どの候補も採用できませんでした。採用中のリビジョンのまま修正を待つか、理由を付けてポリシーの ignore に加えてください")))
         return "blocked"
 
     rel, verdict = chosen
@@ -1055,9 +1105,10 @@ def update_one(ctx, name, args, box):
         "newUnscored": short_rows(diff["unscored"]),
         "newIgnored": short_rows(diff["ignored"]),
     }
-    held = f", holding {', '.join(verdict['holds'])}" if verdict["holds"] else ""
+    held = L(f", holding {', '.join(verdict['holds'])}", f"（Hold: {', '.join(verdict['holds'])}）") if verdict["holds"] else ""
     if args.dry_run:
-        ctx.log(c["cyan"](f"   (dry run) would lock {name} to {rel['release']}{held}"))
+        ctx.log(c["cyan"](L(f"   (dry run) would lock {name} to {rel['release']}{held}",
+                            f"   （dry run）{name} を {rel['release']} で lock します{held}")))
         return "adopted"
     undo = Undo([ctx.path("pins"), ctx.path("record"), ctx.repo / "flake.lock"])
     try:
@@ -1100,7 +1151,8 @@ def restore_lock(ctx, name, prev, args):
     """Nothing newer passed and the lock is not what the Gate adopted: put the
     recorded revision back."""
     if args.dry_run:
-        ctx.log(ctx.c["cyan"](f"   (dry run) would move the lock back to {prev['release']}"))
+        ctx.log(ctx.c["cyan"](L(f"   (dry run) would move the lock back to {prev['release']}",
+                                f"   （dry run）lock を {prev['release']} に戻します")))
         return "restored"
     undo = Undo([ctx.repo / "flake.lock"])
     try:
@@ -1108,8 +1160,12 @@ def restore_lock(ctx, name, prev, args):
     except BaseException:
         undo.restore()
         raise
-    ctx.log(ctx.c["green"](f"   ✓ lock moved back to the adopted {prev['release']}"))
+    ctx.log(ctx.c["green"](L(f"   ✓ lock moved back to the adopted {prev['release']}",
+                             f"   ✓ lock を採用中の {prev['release']} に戻しました")))
     return "restored"
+
+
+RESULT_JA = {"current": "最新", "adopted": "採用", "restored": "lock を復元", "blocked": "採用できず", "error": "エラー"}
 
 
 def cmd_update(ctx, args):
@@ -1123,12 +1179,13 @@ def cmd_update(ctx, args):
         try:
             results[n] = update_one(ctx, n, args, box)
         except GateError as ex:
-            ctx.log(ctx.c["red"](f"   ✗ {n}: cannot decide — {ex}"))
+            ctx.log(ctx.c["red"](L(f"   ✗ {n}: cannot decide — {ex}", f"   ✗ {n}: 判断できません。{ex}")))
             results[n] = "error"
     if box.get("snap"):
-        ctx.log(ctx.c["dim"](f"NVD snapshot {box['snap']['id']} (reuse: --nvd-snapshot {box['snap']['id']} --as-of {ctx.as_of.isoformat()})"))
-    summary = ", ".join(f"{n}: {r}" for n, r in results.items())
-    ctx.log(ctx.c["bold"](f"result — {summary}"))
+        ctx.log(ctx.c["dim"](L(f"NVD snapshot {box['snap']['id']} (reuse: --nvd-snapshot {box['snap']['id']} --as-of {ctx.as_of.isoformat()})",
+                               f"NVD のスナップショット {box['snap']['id']}（再利用: --nvd-snapshot {box['snap']['id']} --as-of {ctx.as_of.isoformat()}）")))
+    summary = ", ".join(f"{n}: {L(r, RESULT_JA[r])}" for n, r in results.items())
+    ctx.log(ctx.c["bold"](L(f"result — {summary}", f"結果: {summary}")))
     if "error" in results.values():
         return 2
     return 1 if "blocked" in results.values() else 0
@@ -1169,8 +1226,9 @@ def cmd_hold(ctx, args):
 def cmd_latest(ctx, args):
     inp = policy_input(ctx.gate(), args.input)
     _, rev = channel_head(inp["channel"])
-    ctx.log(ctx.c["yellow"](f"⚠ {args.attr}: follows the {inp['channel']} head — no cooldown, no scan"
-                            " (your call; the reason is recorded)"))
+    ctx.log(ctx.c["yellow"](L(f"⚠ {args.attr}: follows the {inp['channel']} head — no cooldown, no scan"
+                            " (your call; the reason is recorded)",
+                              f"⚠ {args.attr}: {inp['channel']} の head に従います。待機期間も検査もありません（ご自身の判断によるもので、理由を記録します）")))
     return set_pin(ctx, args, "latest", rev, prefetch(ctx, rev), args.reason)
 
 
@@ -1195,7 +1253,7 @@ def cmd_bump_latest(ctx, args):
             pin.update(rev=rev, narHash=nar, since=today_utc().isoformat())
             touched.add(pin["input"])
         if not touched:
-            ctx.log(ctx.c["green"]("✓ every Latest Pin is on its channel head"))
+            ctx.log(ctx.c["green"](L("✓ every Latest Pin is on its channel head", "✓ Latest Pin はすべてチャネルの head です")))
             return 0
         if args.dry_run:
             undo.restore()
@@ -1207,7 +1265,7 @@ def cmd_bump_latest(ctx, args):
     except BaseException:
         undo.restore()
         raise
-    ctx.log(ctx.c["green"]("✓ Latest Pins bumped"))
+    ctx.log(ctx.c["green"](L("✓ Latest Pins bumped", "✓ Latest Pin を進めました")))
     return 0
 
 
@@ -1216,7 +1274,7 @@ def cmd_release(ctx, args):
     pins = read_pins(ctx)
     keep = [p for p in pins["pins"] if not (p["input"] == args.input and p["attr"] == args.attr)]
     if len(keep) == len(pins["pins"]):
-        raise GateError(f"no pin for {args.attr} on {args.input}")
+        raise GateError(L(f"no pin for {args.attr} on {args.input}", f"{args.input} に {args.attr} のピンはありません"))
     undo = Undo([pins_path])
     try:
         pins["pins"] = keep
@@ -1226,7 +1284,8 @@ def cmd_release(ctx, args):
     except BaseException:
         undo.restore()
         raise
-    ctx.log(ctx.c["green"](f"✓ {args.attr} ({args.input}) follows the gated input again"))
+    ctx.log(ctx.c["green"](L(f"✓ {args.attr} ({args.input}) follows the gated input again",
+                             f"✓ {args.attr}（{args.input}）は、ふたたび Gate を通した input に従います")))
     return 0
 
 
@@ -1240,46 +1299,54 @@ def status(ctx, as_of=None, network=True):
     record = read_record(ctx)
     lines, failing, data = [], False, {"inputs": {}, "pins": gate["pins"]}
     heads = {}
-    lines.append(c["bold"](f"nixpkgs Gate (cooldown {cooldown}d, minCvss {policy.get('minCvss', 7.0)}, as-of {as_of})"))
+    lines.append(c["bold"](L(f"nixpkgs Gate (cooldown {cooldown}d, minCvss {policy.get('minCvss', 7.0)}, as-of {as_of})",
+                             f"nixpkgs Gate（待機 {cooldown} 日、minCvss {policy.get('minCvss', 7.0)}、基準日 {as_of}）")))
     for name in sorted(policy.get("inputs") or {}):
         inp = policy_input(gate, name)
         locked = locked_input(ctx.repo, name)
         rec = record["inputs"].get(name)
         row = {"locked": locked["rev"], "recorded": rec.get("rev") if rec else None}
         age = (as_of - datetime.datetime.fromtimestamp(locked["lastModified"], datetime.timezone.utc).date()).days
-        head = f"  {name:<16} {locked['rev'][:12]} (commit {age}d old)"
+        head = L(f"  {name:<16} {locked['rev'][:12]} (commit {age}d old)",
+                 f"  {name:<16} {locked['rev'][:12]}（コミットは {age} 日前）")
         if not rec:
             failing = True
-            lines.append(head + c["red"]("  NO RECORD — not adopted through the Gate")
+            lines.append(head + c["red"](L("  NO RECORD — not adopted through the Gate", "  記録なし（Gate を通して採用していません）"))
                          + f" → {ctx.prog} nixpkgs update {name}")
         elif rec["rev"] != locked["rev"]:
             failing = True
-            lines.append(head + c["red"](f"  LOCK ≠ RECORD ({rec['rev'][:12]}) — moved outside the Gate (nix flake update?)")
+            lines.append(head + c["red"](L(f"  LOCK ≠ RECORD ({rec['rev'][:12]}) — moved outside the Gate (nix flake update?)",
+                                           f"  lock と記録（{rec['rev'][:12]}）が不一致。Gate の外で変更されています（nix flake update？）"))
                          + f" → {ctx.prog} nixpkgs update {name}")
         else:
-            lines.append(head + c["green"](f"  gated: {rec['release']}") + c["dim"](f" (as-of {rec['asOf']}"
-                         + (f", fast path: {rec['fastPath']}" if rec.get("fastPath") else "") + ")"))
+            lines.append(head + c["green"](L(f"  gated: {rec['release']}", f"  Gate 通過: {rec['release']}")) + c["dim"](L(f" (as-of {rec['asOf']}", f"（基準日 {rec['asOf']}")
+                         + (L(", fast path: ", "、Fast path: ") + rec["fastPath"] if rec.get("fastPath") else "")
+                         + L(")", "）")))
         if network:
             try:
                 cand, hd, _ = find_candidate(ctx, inp["channel"], as_of, cooldown)
                 heads[name] = hd
                 row["candidate"] = cand["release"]
-                lines.append(c["dim"](f"    candidate past cooldown: {cand['release']} (published {iso(cand['published'])});"
-                                      f" head: {hd['release']}"))
+                lines.append(c["dim"](L(f"    candidate past cooldown: {cand['release']} (published {iso(cand['published'])});"
+                                      f" head: {hd['release']}",
+                                        f"    待機期間を過ぎた候補: {cand['release']}（公開 {iso(cand['published'])}）、head: {hd['release']}")))
                 if rec and rec["release"] != cand["release"] and (not rec.get("publishedAt") or iso(cand["published"]) > rec["publishedAt"]):
                     failing = True
-                    lines.append(c["yellow"](f"    ⚠ newer candidate past cooldown: {cand['release']}")
+                    lines.append(c["yellow"](L(f"    ⚠ newer candidate past cooldown: {cand['release']}",
+                                               f"    ⚠ 待機期間を過ぎた新しい候補: {cand['release']}"))
                                  + f" → {ctx.prog} nixpkgs update {name}")
             except GateError as ex:
-                lines.append(c["yellow"](f"    ⚠ channel history unavailable: {ex}"))
+                lines.append(c["yellow"](L(f"    ⚠ channel history unavailable: {ex}", f"    ⚠ チャネルの履歴を取得できません: {ex}")))
         data["inputs"][name] = row
     for pin in gate["pins"]:
         mark = c["yellow"]("latest") if pin["mode"] == "latest" else c["cyan"]("hold  ")
-        line = f"  {mark} {pin['attr']:<20} {pin['input']:<16} {pin['rev'][:12]} since {pin.get('since', '?')} — {pin.get('reason', '')}"
+        line = f"  {mark} {pin['attr']:<20} {pin['input']:<16} {pin['rev'][:12]} " + L(
+            f"since {pin.get('since', '?')} — ", f"{pin.get('since', '?')} から: ") + pin.get("reason", "")
         hd = heads.get(pin["input"])
         if pin["mode"] == "latest" and hd and hd["rev"] != pin["rev"]:
             failing = True
-            line += c["yellow"](f"  (head moved → {ctx.prog} nixpkgs bump-latest {pin['attr']})")
+            line += c["yellow"](L(f"  (head moved → {ctx.prog} nixpkgs bump-latest {pin['attr']})",
+                                  f"  （head が進みました → {ctx.prog} nixpkgs bump-latest {pin['attr']}）"))
         lines.append(line)
     return lines, failing, data
 
@@ -1293,40 +1360,53 @@ def cmd_status(ctx, args):
 
 def add_parsers(sub, common, dirty):
     p = sub.add_parser("nixpkgs", parents=[common],
-                       help="nixpkgs Gate: cooldown + vulnerability-gated input updates, Holds, Latest Pins")
+                       help=L("nixpkgs Gate: cooldown + vulnerability-gated input updates, Holds, Latest Pins",
+                              "nixpkgs Gate: 待機期間と脆弱性検査を通す input の更新、Hold、Latest Pin"))
     ns = p.add_subparsers(dest="gate_cmd")
 
-    s = ns.add_parser("status", parents=[common], help="locked vs recorded vs candidate, and the pins")
+    s = ns.add_parser("status", parents=[common], help=L("locked vs recorded vs candidate, and the pins",
+                                                         "lock・記録・候補の比較と、ピンの一覧"))
     s.add_argument("--as-of", metavar="DATE")
 
     u = ns.add_parser("update", parents=[common, dirty],
-                      help="adopt the newest release past the cooldown that passes the scan")
-    u.add_argument("inputs", nargs="*", metavar="INPUT", help="gated inputs (default: all)")
-    u.add_argument("--as-of", metavar="DATE", help="decide as of this UTC date (reproduce a past decision)")
+                      help=L("adopt the newest release past the cooldown that passes the scan",
+                             "待機期間を過ぎ、検査を通る最新のリリースを採用する"))
+    u.add_argument("inputs", nargs="*", metavar="INPUT", help=L("gated inputs (default: all)",
+                                                                "Gate の対象の input（既定: すべて）"))
+    u.add_argument("--as-of", metavar="DATE", help=L("decide as of this UTC date (reproduce a past decision)",
+                                                     "この UTC の日付を基準に判断する（過去の判断の再現用）"))
     u.add_argument("--fast-path", metavar="REASON",
-                   help="take the channel head, skipping the cooldown (still scanned; reason recorded)")
+                   help=L("take the channel head, skipping the cooldown (still scanned; reason recorded)",
+                          "待機せずチャネルの head を採用する（検査は行い、理由を記録します）"))
     u.add_argument("--accept-holds", action="store_true",
-                   help="when only leaf packages block, write the Holds and adopt (policy autoHold = true: always)")
-    u.add_argument("--nvd-snapshot", metavar="ID", help="reuse a cached NVD snapshot instead of fetching")
-    u.add_argument("--dry-run", action="store_true", help="decide and scan, write nothing")
+                   help=L("when only leaf packages block, write the Holds and adopt (policy autoHold = true: always)",
+                          "妨げが末端のパッケージだけなら、Hold を書いて採用する（ポリシーの autoHold = true なら常に）"))
+    u.add_argument("--nvd-snapshot", metavar="ID", help=L("reuse a cached NVD snapshot instead of fetching",
+                                                          "NVD のフィードを取得せず、保存済みのスナップショットを使う"))
+    u.add_argument("--dry-run", action="store_true", help=L("decide and scan, write nothing", "判断と検査だけを行い、何も書き込まない"))
 
-    h = ns.add_parser("hold", parents=[common, dirty], help="keep one top-level attr at an older revision")
+    h = ns.add_parser("hold", parents=[common, dirty], help=L("keep one top-level attr at an older revision",
+                                                              "最上位の属性を 1 つ、古いリビジョンのままにする"))
     h.add_argument("input")
     h.add_argument("attr")
     h.add_argument("--reason", required=True)
-    h.add_argument("--rev", help="nixpkgs revision (default: the input's locked revision)")
+    h.add_argument("--rev", help=L("nixpkgs revision (default: the input's locked revision)",
+                                   "nixpkgs のリビジョン（既定: input の lock 中のリビジョン）"))
 
     lt = ns.add_parser("latest", parents=[common, dirty],
-                       help="opt one top-level attr in to the channel head (no cooldown, no scan)")
+                       help=L("opt one top-level attr in to the channel head (no cooldown, no scan)",
+                              "最上位の属性を 1 つ、チャネルの head に従わせる（待機も検査もなし）"))
     lt.add_argument("input")
     lt.add_argument("attr")
     lt.add_argument("--reason", required=True)
 
-    b = ns.add_parser("bump-latest", parents=[common, dirty], help="move Latest Pins to the channel head")
+    b = ns.add_parser("bump-latest", parents=[common, dirty], help=L("move Latest Pins to the channel head",
+                                                                     "Latest Pin をチャネルの head に進める"))
     b.add_argument("attrs", nargs="*")
     b.add_argument("--dry-run", action="store_true")
 
-    r = ns.add_parser("release", parents=[common, dirty], help="drop a Hold / Latest Pin")
+    r = ns.add_parser("release", parents=[common, dirty], help=L("drop a Hold / Latest Pin",
+                                                                 "Hold または Latest Pin を外す"))
     r.add_argument("input")
     r.add_argument("attr")
     return p

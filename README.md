@@ -10,6 +10,7 @@ manifest says *why* each divergence exists, so the tool can tell you not only
 > 固定した flake input・brew-nix の cask を一覧し、更新するためのツールです。
 > 各項目が「なぜ必要か」をマニフェストに書いておくことで、「古くなった」だけでなく
 > 「この overlay はもう消してよい」まで判定します。
+> 画面の文章は、システムの言語に合わせて日本語か英語になります（`--lang ja` / `--lang en` で指定できます）。
 
 ## Why this exists
 
@@ -150,6 +151,23 @@ shows the current step, to follow a long run from another tab.
 All of it goes to stderr, and only to a terminal: pipes, logs and CI get plain
 lines. `NO_COLOR` or `--no-color` removes the colours. The look is from
 [cli-kit](https://github.com/benjilx/cli-kit) (MIT).
+
+Messages are in Japanese or English (日本語と英語に対応しています):
+
+```bash
+nix run .#nix-pins -- check --lang ja     # or en; auto = the language of the system
+NIX_PINS_LANG=en nix run .#nix-pins       # the same, for a wrapper script or a shell profile
+```
+
+`--lang` comes first, then `NIX_PINS_LANG`, then `LC_ALL` / `LC_MESSAGES` /
+`LANG` (`LANGUAGE` takes precedence over them). When none is set, the settings of
+macOS or `/etc/locale.conf` decide. Any other language gets English. Statuses
+(`OUTDATED`, `DROP?`, …), option names, exit codes, `check --json` and the files
+nix-pins writes are the same in both.
+
+```
+⚠ ripgrep: ピン 14.1.0 < 上流 14.1.1。実行するコマンド: nix-pins update ripgrep
+```
 
 Exit codes: `0` clean, `1` work to do (outdated pin, drift), `2` the manifest or
 the tool is broken — so CI can file an issue on `1` and fail on `2`.

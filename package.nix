@@ -16,6 +16,7 @@ stdenvNoCC.mkDerivation {
     fileset = lib.fileset.unions [
       ./nix-pins.py
       ./nixpkgs_gate.py
+      ./lang.py
       ./progress.py
     ];
   };
@@ -27,6 +28,7 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     install -Dm644 $src/nix-pins.py $out/libexec/nix-pins/nix-pins.py
     install -Dm644 $src/nixpkgs_gate.py $out/libexec/nix-pins/nixpkgs_gate.py
+    install -Dm644 $src/lang.py $out/libexec/nix-pins/lang.py
     install -Dm644 $src/progress.py $out/libexec/nix-pins/progress.py
     # Unbuffered, so progress of long runs shows up promptly in `| tee` / CI logs.
     # vulnix is the nixpkgs Gate's scanner: pinned here so a scan's tool version
