@@ -41,6 +41,7 @@ Environment:
   NIX_PINS_REPO  flake to operate on (default: the nearest directory at or
                  above the working directory that contains flake.nix)
   NIX_PINS_PROG  how to spell this command in hints (default: nix-pins)
+  NIX_PINS_LANG  ja | en, the language of the messages (see lang.py; `--lang` wins)
 
 Stdlib only. Requires: nix (flakes enabled), git, network; `gh` is used for the
 GitHub API when available (falls back to plain HTTPS, honoring $GITHUB_TOKEN).
@@ -68,8 +69,11 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import nixpkgs_gate  # noqa: E402  (ships next to this script)
-from progress import Progress, animated  # noqa: E402
+import lang  # noqa: E402  (these ship next to this script)
+import nixpkgs_gate  # noqa: E402
+from lang import L  # noqa: E402
+from progress import Progress, animated, pad  # noqa: E402
+from progress import width as text_width  # noqa: E402
 
 def find_repo():
     """$NIX_PINS_REPO, else the nearest flake at or above the working directory."""
@@ -204,7 +208,8 @@ def run(cmd, check=True, timeout=None, waiting=None):
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=REPO)
     if check and p.returncode != 0:
         raise RuntimeError(
-            f"command failed ({p.returncode}): {' '.join(map(shlex.quote, cmd))}\n"
+            L(f"command failed ({p.returncode}): {' '.join(map(shlex.quote, cmd))}\n",
+              f"コマンドが失敗しました（{p.returncode}）: {' '.join(map(shlex.quote, cmd))}\n")
             + p.stderr.strip()[-2000:]
         )
     return p
@@ -219,19 +224,22 @@ def require_clean_tree(args):
         return True
     p = run(["git", "status", "--porcelain", "--", *owned_paths()], check=False)
     if p.returncode != 0:
-        print(yellow("warning: could not read git status; skipping the clean-tree check"),
+        print(yellow(L("warning: could not read git status; skipping the clean-tree check",
+                       "警告: git の状態を読めないため、未コミットの変更があるかどうかの確認を省きます")),
               file=sys.stderr)
         return True
     dirty = [line for line in p.stdout.splitlines() if line.strip()]
     if not dirty:
         return True
-    print(red("✗ the files nix-pins writes to already have uncommitted changes:"))
+    print(red(L("✗ the files nix-pins writes to already have uncommitted changes:",
+                "✗ nix-pins が書き換えるファイルに、未コミットの変更があります:")))
     for line in dirty[:20]:
         print(red(f"    {line}"))
     if len(dirty) > 20:
-        print(red(f"    … and {len(dirty) - 20} more"))
-    print("  commit or stash them first, so `git checkout --` can undo this run,")
-    print("  or pass --allow-dirty to proceed without that safety net")
+        print(red(L(f"    … and {len(dirty) - 20} more", f"    … ほか {len(dirty) - 20} 件")))
+    print(L("  commit or stash them first, so `git checkout --` can undo this run,",
+            "  先に commit か stash をすると、この実行を `git checkout --` で元に戻せます。"))
+    print(L("  or pass --allow-dirty to proceed without that safety net", "  戻せなくてもよければ --allow-dirty を付けてください。"))
     return False
 
 
@@ -246,7 +254,8 @@ def flake_attr(*parts):
     quoted = []
     for part in parts:
         if '"' in part:
-            raise ConfigError(f"attrpath component contains a quote: {part!r}")
+            raise ConfigError(L(f"attrpath component contains a quote: {part!r}",
+                                f"attrpath の要素に引用符が含まれています: {part!r}"))
         quoted.append(part if re.fullmatch(r"[A-Za-z0-9_-]+[A-Za-z0-9_.-]*", part) and "." not in part else f'"{part}"')
     return ".".join(quoted)
 
@@ -256,9 +265,10 @@ def flake_eval(attrpath, raw=False, apply=None):
     cmd = ["nix", "eval", mode, f".#{attrpath}"]
     if apply:
         cmd += ["--apply", apply]
-    p = run(cmd, check=False, waiting=("reading", f"Evaluating .#{attrpath}"))
+    p = run(cmd, check=False, waiting=("reading", L(f"Evaluating .#{attrpath}", f".#{attrpath} を評価しています")))
     if p.returncode != 0:
-        raise RuntimeError(f"nix eval .#{attrpath} failed:\n{p.stderr.strip()[-2000:]}")
+        raise RuntimeError(L(f"nix eval .#{attrpath} failed:\n{p.stderr.strip()[-2000:]}",
+                             f"nix eval .#{attrpath} に失敗しました:\n{p.stderr.strip()[-2000:]}"))
     return p.stdout.strip() if raw else json.loads(p.stdout)
 
 
@@ -277,7 +287,8 @@ def gate_info():
             if "does not provide attribute" in str(ex) or "attribute 'gate' missing" in str(ex):
                 _gate = None
             else:
-                raise ConfigError(f"the flake's nix-pins.gate does not evaluate:\n{ex}") from ex
+                raise ConfigError(L(f"the flake's nix-pins.gate does not evaluate:\n{ex}",
+                                    f"flake の nix-pins.gate を評価できません:\n{ex}")) from ex
     return _gate
 
 
@@ -298,7 +309,8 @@ def layout():
         try:
             _layout = flake_eval(flake_attr("nix-pins", "layout"))
         except RuntimeError as ex:
-            raise ConfigError(f"the flake's nix-pins output does not evaluate:\n{ex}") from ex
+            raise ConfigError(L(f"the flake's nix-pins output does not evaluate:\n{ex}",
+                                f"flake の nix-pins 出力を評価できません:\n{ex}")) from ex
     return _layout
 
 
@@ -322,14 +334,15 @@ def installed_map():
     of killing the whole column. Host names are forced without their values."""
     hosts = flake_eval(flake_attr("nix-pins", "installed"), apply="builtins.attrNames")
     out = {}
-    with busy("reading", "Evaluating hosts", total=len(hosts)) as line:
+    with busy("reading", L("Evaluating hosts", "ホストを評価しています"), total=len(hosts)) as line:
         for host in hosts:
             try:
                 out[host] = flake_eval(flake_attr("nix-pins", "installed", host))
             except RuntimeError as ex:
                 tail = str(ex).strip().splitlines()[-1] if str(ex).strip() else "?"
-                line.say(yellow(f"warning: installed check failed for host {host} — the host itself"
-                                f" may not evaluate ({tail})"), file=sys.stderr)
+                line.say(yellow(L(f"warning: installed check failed for host {host} — the host itself"
+                                f" may not evaluate ({tail})",
+                                  f"警告: ホスト {host} のインストール状況を確認できません。ホスト自体を評価できない可能性があります（{tail}）")), file=sys.stderr)
                 out[host] = {}
             line.advance()
     return out
@@ -343,6 +356,10 @@ AUTO_NOTES = (
     "Auto Pin (generated data): outruns the brew-api snapshot for one cask. "
     "Delete the JSON once BASE catches up (DROP?)."
 )
+AUTO_NOTES_JA = (
+    "Auto Pin（生成されたデータ）: cask を 1 つだけ、brew-api のスナップショットより先へ進めます。"
+    "BASE が追いついたら（DROP?）この JSON を削除してください。"
+)
 
 
 def load_manifest():
@@ -353,7 +370,8 @@ def load_manifest():
     try:
         envelope = flake_eval(flake_attr("nix-pins", "manifest"))
     except RuntimeError as ex:
-        raise ConfigError(f"the flake's nix-pins output does not evaluate:\n{ex}") from ex
+        raise ConfigError(L(f"the flake's nix-pins output does not evaluate:\n{ex}",
+                            f"flake の nix-pins 出力を評価できません:\n{ex}")) from ex
     PLATFORMS = envelope["platforms"]
     return envelope["entries"]
 
@@ -366,7 +384,8 @@ def auto_dir():
 def auto_pin_path(token):
     d = auto_dir()
     if d is None:
-        raise ConfigError("this flake has no Auto Pin directory (mkNixPins autoPinsDir)")
+        raise ConfigError(L("this flake has no Auto Pin directory (mkNixPins autoPinsDir)",
+                            "この flake には Auto Pin のディレクトリがありません（mkNixPins の autoPinsDir）"))
     return d / f"{token}.json"
 
 
@@ -376,11 +395,12 @@ def read_auto_pin(path):
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError) as ex:
-        raise ConfigError(f"{rel}: unreadable Auto Pin ({ex})") from ex
+        raise ConfigError(L(f"{rel}: unreadable Auto Pin ({ex})", f"{rel}: Auto Pin を読めません（{ex}）")) from ex
     if data.get("schema") != AUTO_SCHEMA:
         raise ConfigError(
-            f"{rel}: schema {data.get('schema')!r}, expected {AUTO_SCHEMA}"
-            " — regenerate it with `update`"
+            L(f"{rel}: schema {data.get('schema')!r}, expected {AUTO_SCHEMA}"
+            " — regenerate it with `update`",
+              f"{rel}: schema が {data.get('schema')!r} です（必要な値は {AUTO_SCHEMA}）。`update` で作り直してください")
         )
     for field, want in (
         ("kind", str),
@@ -391,11 +411,14 @@ def read_auto_pin(path):
         ("enabled", bool),
     ):
         if not isinstance(data.get(field), want):
-            raise ConfigError(f"{rel}: field `{field}` must be a {want.__name__}")
+            raise ConfigError(L(f"{rel}: field `{field}` must be a {want.__name__}",
+                                f"{rel}: `{field}` は {want.__name__} でなければなりません"))
     if data["kind"] != "brew-cask":
-        raise ConfigError(f"{rel}: unknown kind {data['kind']!r} (known: brew-cask)")
+        raise ConfigError(L(f"{rel}: unknown kind {data['kind']!r} (known: brew-cask)",
+                            f"{rel}: 未知の kind {data['kind']!r} です（使える値: brew-cask）"))
     if data["token"] != path.stem:
-        raise ConfigError(f"{rel}: token {data['token']!r} does not match the file name")
+        raise ConfigError(L(f"{rel}: token {data['token']!r} does not match the file name",
+                            f"{rel}: token {data['token']!r} がファイル名と一致しません"))
     return data
 
 
@@ -423,7 +446,7 @@ def auto_entries():
                 "versionRegex": None,
                 "fixedAgainst": None,
                 "update": True,
-                "notes": AUTO_NOTES,
+                "notes": L(AUTO_NOTES, AUTO_NOTES_JA),
                 "_auto": data,
             }
         )
@@ -444,48 +467,57 @@ def validate_entries(entries):
     for e in entries:
         name = e.get("name")
         if not name:
-            problems.append("an entry has no `name`")
+            problems.append(L("an entry has no `name`", "`name` のない項目があります"))
             continue
         if name in seen:
-            problems.append(f"{name}: duplicate entry (already defined by {seen[name]})")
+            problems.append(L(f"{name}: duplicate entry (already defined by {seen[name]})",
+                              f"{name}: 項目が重複しています（{seen[name]} で定義済み）"))
         seen[name] = e.get("file")
         if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-            problems.append(f"{name!r}: entry names must match [A-Za-z0-9._-]+ (they become attrpaths)")
+            problems.append(L(f"{name!r}: entry names must match [A-Za-z0-9._-]+ (they become attrpaths)",
+                              f"{name!r}: 項目名に使えるのは [A-Za-z0-9._-]+ だけです（attrpath になるため）"))
         if e.get("kind") not in KNOWN_KINDS:
             problems.append(
-                f"{name}: unknown kind {e.get('kind')!r}"
-                f" (known: {', '.join(sorted(KNOWN_KINDS))})"
+                L(f"{name}: unknown kind {e.get('kind')!r}"
+                f" (known: {', '.join(sorted(KNOWN_KINDS))})",
+                  f"{name}: 未知の kind {e.get('kind')!r} です（使える値: {', '.join(sorted(KNOWN_KINDS))}）")
             )
         if not is_auto_entry(e) and not isinstance(e.get("enable"), bool):
-            problems.append(f"{name}: `enable` must be a boolean — wiring is data")
+            problems.append(L(f"{name}: `enable` must be a boolean — wiring is data",
+                              f"{name}: `enable` は真偽値で書いてください。この値で適用するかどうかが決まります"))
         for p in e.get("purpose") or []:
             if p not in KNOWN_PURPOSES:
-                problems.append(f"{name}: unknown purpose {p!r}")
+                problems.append(L(f"{name}: unknown purpose {p!r}", f"{name}: 未知の purpose {p!r} です"))
         if e.get("platform") not in PLATFORMS:
-            problems.append(f"{name}: unknown platform {e.get('platform')!r}")
+            problems.append(L(f"{name}: unknown platform {e.get('platform')!r}",
+                              f"{name}: 未知の platform {e.get('platform')!r} です"))
         if e.get("source"):
             scheme = e["source"].split(":", 1)[0]
             if scheme not in SOURCE_SCHEMES:
-                problems.append(f"{name}: unknown source scheme {scheme!r}")
+                problems.append(L(f"{name}: unknown source scheme {scheme!r}",
+                                  f"{name}: 未知の source の種類 {scheme!r} です"))
         rx = e.get("versionRegex")
         if rx:
             try:
                 groups = re.compile(rx).groups
             except re.error as ex:
-                problems.append(f"{name}: versionRegex does not compile ({ex})")
+                problems.append(L(f"{name}: versionRegex does not compile ({ex})",
+                                  f"{name}: versionRegex が正規表現として正しくありません（{ex}）"))
             else:
                 if groups != 1:
                     problems.append(
-                        f"{name}: versionRegex must have exactly one capture group"
-                        f" (it has {groups}) — otherwise the match is not a version"
+                        L(f"{name}: versionRegex must have exactly one capture group"
+                        f" (it has {groups}) — otherwise the match is not a version",
+                          f"{name}: versionRegex のキャプチャグループは 1 つだけにしてください（いまは {groups} 個）。そうでないとバージョンを取り出せません")
                     )
             if not e.get("versionVar") and e.get("update"):
                 problems.append(
-                    f"{name}: update = true, but the version is only readable through"
-                    " versionRegex — the updater can only rewrite `versionVar` bindings"
+                    L(f"{name}: update = true, but the version is only readable through"
+                    " versionRegex — the updater can only rewrite `versionVar` bindings",
+                      f"{name}: update = true ですが、バージョンを versionRegex でしか読めません。書き換えられるのは `versionVar` の値だけです")
                 )
     if problems:
-        raise ConfigError("invalid entries:\n  - " + "\n  - ".join(problems))
+        raise ConfigError(L("invalid entries:\n  - ", "正しくない項目があります:\n  - ") + "\n  - ".join(problems))
 
 
 def locked_input_meta(input_name):
@@ -507,7 +539,7 @@ def flake_input_path(name):
         p = run(
             ["nix", "eval", "--impure", "--raw", "--expr",
              f'(builtins.getFlake "git+file://{REPO}").inputs.{name}.outPath'],
-            waiting=("reading", f"Locating the {name} input"),
+            waiting=("reading", L(f"Locating the {name} input", f"input {name} の場所を調べています")),
         )
         _flake_input_paths[name] = Path(p.stdout.strip())
     return _flake_input_paths[name]
@@ -530,7 +562,7 @@ def brew_api_input():
     """flake.nix での brew-api input 名(layout.brewApiInput)。"""
     name = layout().get("brewApiInput")
     if not name:
-        raise ConfigError("this flake passes no brewApi to mkNixPins")
+        raise ConfigError(L("this flake passes no brewApi to mkNixPins", "この flake は mkNixPins に brewApi を渡していません"))
     return name
 
 
@@ -556,7 +588,8 @@ def hex_to_sri(digest):
     if digest.startswith("sha256-"):
         return digest
     if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
-        raise RuntimeError(f"expected a 64-character sha256 hex digest, got {digest!r}")
+        raise RuntimeError(L(f"expected a 64-character sha256 hex digest, got {digest!r}",
+                             f"64 文字の sha256（16 進数）が必要ですが、{digest!r} でした"))
     return "sha256-" + base64.b64encode(bytes.fromhex(digest)).decode()
 
 
@@ -616,13 +649,16 @@ def pinned_version(entry):
             data = json.loads(path.read_text())
             v = data.get("version")
             if not v:
-                return None, f"no 'version' in {entry['name']}/{entry['releaseJson']}"
+                return None, L(f"no 'version' in {entry['name']}/{entry['releaseJson']}",
+                               f"{entry['name']}/{entry['releaseJson']} に 'version' がありません")
             return str(v), None
         except Exception as ex:  # noqa: BLE001
-            return None, f"releaseJson read failed for {entry['name']}: {ex}"
+            return None, L(f"releaseJson read failed for {entry['name']}: {ex}",
+                           f"{entry['name']} の releaseJson を読めません: {ex}")
     path = REPO / entry["file"]
     if not path.exists():
-        return None, f"{entry['file']} no longer exists — stale manifest entry"
+        return None, L(f"{entry['file']} no longer exists — stale manifest entry",
+                       f"{entry['file']} がもうありません。マニフェストの項目が古くなっています")
     text = path.read_text()
     if entry.get("versionRegex"):
         rx = entry["versionRegex"]
@@ -631,12 +667,14 @@ def pinned_version(entry):
         rx = r"\b" + re.escape(var) + r'\s*=\s*"([^"]+)"'
     found = re.findall(rx, text)
     if not found:
-        return None, f"no match for version pattern in {entry['file']}"
+        return None, L(f"no match for version pattern in {entry['file']}", f"{entry['file']} にバージョンのパターンに合う箇所がありません")
     if not all(isinstance(v, str) for v in found):
-        return None, f"version pattern for {entry['name']} has more than one capture group"
+        return None, L(f"version pattern for {entry['name']} has more than one capture group",
+                       f"{entry['name']} のバージョンのパターンに、キャプチャグループが 2 つ以上あります")
     values = sorted(set(found))
     if len(values) > 1:
-        return None, f"ambiguous versions in {entry['file']}: {', '.join(values)}"
+        return None, L(f"ambiguous versions in {entry['file']}: {', '.join(values)}",
+                       f"{entry['file']} に異なるバージョンが複数あります: {', '.join(values)}")
     return values[0], None
 
 
@@ -701,7 +739,7 @@ def pause(seconds, why):
     if _line is None:
         time.sleep(seconds)
         return
-    with _line.waiting(f"{why}, retrying in {seconds:.0f}s"):
+    with _line.waiting(L(f"{why}, retrying in {seconds:.0f}s", f"{why}。{seconds:.0f} 秒後にやり直します")):
         time.sleep(seconds)
 
 
@@ -728,12 +766,12 @@ def http_json(url):
                 delay = float(after) if after else 0.0
             except ValueError:
                 delay = 0.0
-            pause(min(delay or 2.0**attempt, 15), "rate limited" if ex.code in (403, 429) else f"HTTP {ex.code}")
+            pause(min(delay or 2.0**attempt, 15), L("rate limited", "回数制限に達しました") if ex.code in (403, 429) else f"HTTP {ex.code}")
         except (urllib.error.URLError, TimeoutError):
             if last:
                 raise
             time.sleep(2.0**attempt)
-    raise RuntimeError(f"unreachable: retries exhausted for {url}")
+    raise RuntimeError(L(f"unreachable: retries exhausted for {url}", f"やり直しの上限に達しました: {url}"))
 
 
 def strip_v(tag):
@@ -748,7 +786,7 @@ def _github_latest(owner_repo):
         p = run(["gh", "api", f"repos/{owner_repo}/tags?per_page=1", "--jq", ".[0].name"], check=False)
         if p.returncode == 0 and p.stdout.strip():
             return p.stdout.strip()
-        raise RuntimeError(f"github: no releases or tags for {owner_repo}")
+        raise RuntimeError(L(f"github: no releases or tags for {owner_repo}", f"github: {owner_repo} にリリースもタグもありません"))
     try:
         return http_json(f"https://api.github.com/repos/{owner_repo}/releases/latest")["tag_name"]
     except urllib.error.HTTPError as e:
@@ -784,11 +822,12 @@ def upstream_latest(entry):
         # A manifest can therefore run arbitrary shell; never implicit.
         if not ALLOW_CMD:
             raise RuntimeError(
-                f"source `cmd:` runs a shell command ({rest!r}); pass --allow-cmd-sources to permit it"
+                L(f"source `cmd:` runs a shell command ({rest!r}); pass --allow-cmd-sources to permit it",
+                  f"source の `cmd:` はシェルコマンドを実行します（{rest!r}）。許可するには --allow-cmd-sources を付けてください")
             )
         return run(["bash", "-c", rest]).stdout.strip() or None
     else:
-        raise RuntimeError(f"unknown source scheme: {scheme}")
+        raise RuntimeError(L(f"unknown source scheme: {scheme}", f"未知の source の種類です: {scheme}"))
     if tag is None:
         return None
     if entry.get("tagPattern"):
@@ -828,7 +867,7 @@ def build_entry_drv(entry, system):
         ["nix", "build", "--no-link",
          f".#{flake_attr('nix-pins', 'drv', entry['name'], system)}"],
         check=False,
-        waiting=("compiling", f"Building {entry['name']}"),
+        waiting=("compiling", L(f"Building {entry['name']}", f"{entry['name']} をビルドしています")),
     )
 
 
@@ -851,13 +890,13 @@ def prefetch(entry, src_info, verified):
     if src_info.get("rev") and scheme == "github":
         owner_repo = entry["source"].split(":", 1)[1]
         p = run(["nix", "flake", "prefetch", "--json", f"github:{owner_repo}/{src_info['rev']}"],
-                waiting=("installing", f"Fetching {owner_repo}"))
+                waiting=("installing", L(f"Fetching {owner_repo}", f"{owner_repo} を取得しています")))
         j = json.loads(p.stdout)
         return j.get("hash") or j["locked"]["narHash"]
     urls = [expand_mirror(u) for u in src_info["urls"] if not u.startswith("mirror://")
             or any(u.startswith(k) for k in MIRRORS)]
     if not urls:
-        raise RuntimeError("src has no fetchable URL")
+        raise RuntimeError(L("src has no fetchable URL", "src に取得できる URL がありません"))
     cmd = ["nix", "store", "prefetch-file", "--json"]
     if src_info.get("mode") == "recursive":
         # `--unpack` only reproduces plain-NAR fetchers; fetchzip/fetchFromGitHub
@@ -865,20 +904,23 @@ def prefetch(entry, src_info, verified):
         # hash than the real build. Only acceptable if the build re-checks it.
         if not verified:
             raise RuntimeError(
-                "src uses recursive (NAR) hashing, whose prefetched hash is only "
+                L("src uses recursive (NAR) hashing, whose prefetched hash is only "
                 "trustworthy when the `nix build` verification runs — drop --no-build, "
-                "or update this entry by hand"
+                "or update this entry by hand",
+                  "src は再帰的（NAR）ハッシュを使っています。先に取得して得たハッシュは、`nix build` で検証しないかぎり信用できません。--no-build を外すか、この項目を手で更新してください")
             )
         cmd.append("--unpack")
     if src_info.get("name"):
         cmd += ["--name", src_info["name"]]
     last_err = ""
     for u in urls:
-        p = run(cmd + [u], check=False, waiting=("installing", f"Fetching {entry['name']}"))
+        p = run(cmd + [u], check=False, waiting=("installing", L(f"Fetching {entry['name']}",
+                                                                 f"{entry['name']} を取得しています")))
         if p.returncode == 0:
             return json.loads(p.stdout)["hash"]
         last_err = p.stderr
-    raise RuntimeError(f"prefetch failed for {urls}:\n{last_err.strip()[-800:]}")
+    raise RuntimeError(L(f"prefetch failed for {urls}:\n{last_err.strip()[-800:]}",
+                         f"{urls} を取得できませんでした:\n{last_err.strip()[-800:]}"))
 
 
 # ── check ────────────────────────────────────────────────────────────────────
@@ -916,11 +958,11 @@ def build_rows(entries):
         try:
             return upstream_latest(row["entry"]), None
         except Exception as ex:  # noqa: BLE001 — record and keep going
-            return None, f"upstream lookup failed: {ex}"
+            return None, L(f"upstream lookup failed: {ex}", f"上流のバージョンを調べられませんでした: {ex}")
         finally:
             line.advance()
 
-    with busy("searching", "Checking upstream versions", total=len(looked_up)) as line, \
+    with busy("searching", L("Checking upstream versions", "上流のバージョンを調べています"), total=len(looked_up)) as line, \
             concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futs = {pool.submit(fetch, r): r for r in looked_up}
         for fut, r in futs.items():
@@ -935,7 +977,7 @@ def build_rows(entries):
         report = nix_pins_report()
     except Exception as ex:  # noqa: BLE001
         report = {}
-        print(yellow(f"warning: .#nix-pins.report eval failed: {ex}"), file=sys.stderr)
+        print(yellow(L(f"warning: .#nix-pins.report eval failed: {ex}", f"警告: .#nix-pins.report を評価できません: {ex}")), file=sys.stderr)
     for r in rows:
         e = r["entry"]
         info = report.get(e["name"]) or {}
@@ -944,7 +986,8 @@ def build_rows(entries):
         if e.get("hasStillNeeded") and "compat" in purposes(e):
             verdict = info.get("stillNeeded")
             if verdict == "error":
-                r["error"] = r["error"] or "stillNeeded predicate failed to evaluate (see eval.nix)"
+                r["error"] = r["error"] or L("stillNeeded predicate failed to evaluate (see eval.nix)",
+                                             "stillNeeded の条件を評価できません（eval.nix を参照）")
             else:
                 r["stillNeeded"] = verdict
 
@@ -959,7 +1002,7 @@ def build_rows(entries):
                 if c and c.get("version") is not None:
                     r["nixpkgs"] = cask_display_version(c["version"])
         except Exception as ex:  # noqa: BLE001
-            print(yellow(f"warning: brew-api base lookup failed: {ex}"), file=sys.stderr)
+            print(yellow(L(f"warning: brew-api base lookup failed: {ex}", f"警告: brew-api から base を調べられませんでした: {ex}")), file=sys.stderr)
 
     for r in rows:
         r["status"] = classify(r)
@@ -1015,19 +1058,21 @@ STATUS_COLOR = {
 
 
 def print_table(rows):
-    headers = ["NAME", "PURPOSE", "ENABLED", "PIN/FIX@", "UPSTREAM", "NIXPKGS/BASE", "STATUS"]
+    headers = [L("NAME", "名前"), L("PURPOSE", "目的"), L("ENABLED", "有効"), L("PIN/FIX@", "ピン/修正時"),
+               L("UPSTREAM", "上流"), "NIXPKGS/BASE", L("STATUS", "状態")]
     show_installed = any(r.get("installed") is not None for r in rows)
     if show_installed:
-        headers.append("INSTALLED")
+        headers.append(L("INSTALLED", "導入先"))
     if not rows:
-        print(dim(f"(no entries — add one to {layout()['manifest']})"))
+        print(dim(L(f"(no entries — add one to {layout()['manifest']})",
+                    f"（項目がありません。{layout()['manifest']} に追加してください）")))
         return
     cells = []
     for r in rows:
         cell = [
             r["name"],
             r["purpose"],
-            "yes" if r["enabled"] else "no",
+            L("yes", "はい") if r["enabled"] else L("no", "いいえ"),
             r["pinned"] or "-",
             r["latest"] or "-",
             r["nixpkgs"] or "-",
@@ -1036,12 +1081,12 @@ def print_table(rows):
         if show_installed:
             cell.append(", ".join(r["installed"]) if r.get("installed") else "-")
         cells.append(cell)
-    widths = [max(len(h), *(len(c[i]) for c in cells)) for i, h in enumerate(headers)]
-    print("  ".join(bold(h.ljust(widths[i])) for i, h in enumerate(headers)))
+    widths = [max(text_width(h), *(text_width(c[i]) for c in cells)) for i, h in enumerate(headers)]
+    print("  ".join(bold(pad(h, widths[i])) for i, h in enumerate(headers)))
     for r, c in zip(rows, cells):
         line = []
         for i, cell in enumerate(c):
-            padded = cell.ljust(widths[i])
+            padded = pad(cell, widths[i])
             if i == 6:
                 padded = STATUS_COLOR.get(cell, str)(padded)
             elif not r["enabled"]:
@@ -1066,7 +1111,7 @@ def drift_report(entries):
     found += [p.relative_to(REPO).as_posix()
               for p in sorted(layout_path("packages").glob("*/default.nix"))]
     problems = [
-        f"{f} has no entry in {lay['manifest']} — add one"
+        L(f"{f} has no entry in {lay['manifest']} — add one", f"{f} の項目が {lay['manifest']} にありません。追加してください")
         for f in found
         if f not in tracked
     ]
@@ -1076,9 +1121,10 @@ def drift_report(entries):
     # loader.
     if auto_dir() is not None:
         problems += [
-            f"{lay['autoPins']}/{p.name} is Nix code in the Auto Pin directory — pins are"
+            L(f"{lay['autoPins']}/{p.name} is Nix code in the Auto Pin directory — pins are"
             f" {lay['autoPins']}/<token>.json data and the loader is nix-pins'"
-            " autoPinOverlays; delete or convert it"
+            " autoPinOverlays; delete or convert it",
+              f"{lay['autoPins']}/{p.name} は、Auto Pin のディレクトリにある Nix コードです。ピンは {lay['autoPins']}/<token>.json のデータで、読み込みは nix-pins の autoPinOverlays が行います。削除するか変換してください")
             for p in sorted(auto_dir().glob("*.nix"))
         ]
     missing = {}
@@ -1086,9 +1132,10 @@ def drift_report(entries):
         if not is_auto_entry(e) and not (REPO / e["file"]).exists():
             missing.setdefault(e["file"], []).append(e["name"])
     problems += [
-        f"{f} is referenced by manifest entr{'y' if len(names) == 1 else 'ies'}"
+        L(f"{f} is referenced by manifest entr{'y' if len(names) == 1 else 'ies'}"
         f" {', '.join('`' + n + '`' for n in names)} but does not exist"
-        " — delete the entry, or restore the file"
+        " — delete the entry, or restore the file",
+          f"マニフェストの項目 {', '.join('`' + n + '`' for n in names)} が参照する {f} がありません。項目を消すか、ファイルを戻してください")
         for f, names in sorted(missing.items())
     ]
     return problems
@@ -1102,7 +1149,7 @@ def build_cask_rows(entries):
     try:
         base_map = brew_api_casks()
     except Exception as ex:  # noqa: BLE001
-        print(yellow(f"warning: brew-api input read failed: {ex}"), file=sys.stderr)
+        print(yellow(L(f"warning: brew-api input read failed: {ex}", f"警告: brew-api の input を読めません: {ex}")), file=sys.stderr)
         base_map = {}
 
     def fetch(t):
@@ -1115,7 +1162,7 @@ def build_cask_rows(entries):
             line.advance()
 
     rows = []
-    with busy("searching", "Checking casks", total=len(tokens)) as line, \
+    with busy("searching", L("Checking casks", "cask を調べています"), total=len(tokens)) as line, \
             concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         for t, live, err in pool.map(fetch, tokens):
             base = base_map.get(t, {}).get("version")
@@ -1135,7 +1182,8 @@ def build_cask_rows(entries):
                 row["status"] = "ROLLING"
             elif row["base"] is None:
                 row["status"] = "UNKNOWN"
-                row["error"] = row["error"] or "brew-api input 内に token が見つからない"
+                row["error"] = row["error"] or L("token not found in the brew-api input",
+                                                 "brew-api input 内に token が見つからない")
             elif row["base"] == row["live_version"]:
                 row["status"] = "OK"
             elif (
@@ -1162,7 +1210,7 @@ def brew_api_age():
     meta = locked_input_meta(brew_api_input())
     dt = datetime.datetime.fromtimestamp(meta["lastModified"])
     days = max(0, (datetime.datetime.now() - dt).days)
-    return f"{dt:%Y-%m-%d} 取得({days}日前)"
+    return L(f"fetched {dt:%Y-%m-%d}, {days}d ago", f"{dt:%Y-%m-%d} 取得({days}日前)")
 
 
 def print_cask_rows(rows):
@@ -1173,8 +1221,9 @@ def print_cask_rows(rows):
     except Exception:  # noqa: BLE001
         age = "?"
     print()
-    print(bold(f"Casks — brew-nix 経由(base = brew-api input: {age})"))
-    headers = ["CASK", "BASE", "LIVE", "STATUS"]
+    print(bold(L(f"Casks via brew-nix (base = brew-api input: {age})",
+                 f"Casks — brew-nix 経由(base = brew-api input: {age})")))
+    headers = ["CASK", "BASE", L("LIVE", "最新"), L("STATUS", "状態")]
     cells = [
         [
             r["token"],
@@ -1184,10 +1233,10 @@ def print_cask_rows(rows):
         ]
         for r in rows
     ]
-    widths = [max(len(h), *(len(c[i]) for c in cells)) for i, h in enumerate(headers)]
-    print("  ".join(bold(h.ljust(widths[i])) for i, h in enumerate(headers)))
+    widths = [max(text_width(h), *(text_width(c[i]) for c in cells)) for i, h in enumerate(headers)]
+    print("  ".join(bold(pad(h, widths[i])) for i, h in enumerate(headers)))
     for c in cells:
-        line = [c[i].ljust(widths[i]) for i in range(len(headers))]
+        line = [pad(c[i], widths[i]) for i in range(len(headers))]
         line[3] = STATUS_COLOR.get(c[3], str)(line[3])
         print("  ".join(line))
 
@@ -1208,7 +1257,8 @@ def cmd_check(args):
                 hosts = sorted(h for h, m in inst.items() if m.get(r["name"]) is True)
                 r["installed"] = hosts
         except Exception as ex:  # noqa: BLE001
-            print(yellow(f"warning: .#nix-pins.installed eval failed: {ex}"), file=sys.stderr)
+            print(yellow(L(f"warning: .#nix-pins.installed eval failed: {ex}",
+                           f"警告: .#nix-pins.installed を評価できません: {ex}")), file=sys.stderr)
 
     gate_lines, gate_failing, gate_data = [], False, None
     if gate_info() is not None:
@@ -1239,11 +1289,13 @@ def cmd_check(args):
             if r["status"] == "OUTDATED":
                 warned = True
                 if r["entry"].get("releaseJson"):
-                    hint = f" — run: nix flake lock --update-input {r['name']}  (or {PROG} update {r['name']})"
+                    hint = L(f" — run: nix flake lock --update-input {r['name']}  (or {PROG} update {r['name']})",
+                             f"。実行するコマンド: nix flake lock --update-input {r['name']}  （または {PROG} update {r['name']}）")
                 else:
-                    hint = f" — run: {PROG} update {r['name']}"
+                    hint = L(f" — run: {PROG} update {r['name']}", f"。実行するコマンド: {PROG} update {r['name']}")
                 print(
-                    red(f"⚠ {r['name']}: pinned {r['pinned']} < upstream {r['latest']}")
+                    red(L(f"⚠ {r['name']}: pinned {r['pinned']} < upstream {r['latest']}",
+                          f"⚠ {r['name']}: ピン {r['pinned']} < 上流 {r['latest']}"))
                     + hint
                 )
             if r["status"].startswith("AHEAD"):
@@ -1252,8 +1304,10 @@ def cmd_check(args):
                 # version strings are not reliably ordered in the first place).
                 warned = True
                 print(
-                    yellow(f"ℹ {r['name']}: pinned {r['pinned']} is ahead of upstream {r['latest']}")
-                    + " — a prerelease pin, or the source lags; confirm which rather than trusting it"
+                    yellow(L(f"ℹ {r['name']}: pinned {r['pinned']} is ahead of upstream {r['latest']}",
+                             f"ℹ {r['name']}: ピン {r['pinned']} が上流の {r['latest']} より新しくなっています"))
+                    + L(" — a prerelease pin, or the source lags; confirm which rather than trusting it",
+                        "。プレリリース版のピンか、情報元の遅れです。どちらなのかを確かめてください")
                 )
             if (
                 r["pin"]
@@ -1263,35 +1317,41 @@ def cmd_check(args):
             ):
                 warned = True
                 print(
-                    yellow(f"ℹ {r['name']}: nixpkgs ({r['nixpkgs']}) is newer than the pin ({r['pinned']})")
-                    + " — the pin is now holding this package back; update it or drop it"
+                    yellow(L(f"ℹ {r['name']}: nixpkgs ({r['nixpkgs']}) is newer than the pin ({r['pinned']})",
+                             f"ℹ {r['name']}: nixpkgs（{r['nixpkgs']}）がピン（{r['pinned']}）より新しくなっています"))
+                    + L(" — the pin is now holding this package back; update it or drop it",
+                        "。いまはピンのせいで古いままです。更新するか、外してください")
                 )
             if r["status"].endswith("+DROP?"):
                 warned = True
                 print(
-                    cyan(f"ℹ {r['name']}: nixpkgs already ships {r['nixpkgs']} (≥ upstream {r['latest']})")
-                    + " — this version-lag pin may be removable"
+                    cyan(L(f"ℹ {r['name']}: nixpkgs already ships {r['nixpkgs']} (≥ upstream {r['latest']})",
+                           f"ℹ {r['name']}: nixpkgs に {r['nixpkgs']} が入りました（上流 {r['latest']} 以上）"))
+                    + L(" — this version-lag pin may be removable", "。version-lag のこのピンは外せるかもしれません")
                 )
             if r["status"] == "FIXED-UPSTREAM":
                 warned = True
                 print(
-                    cyan(f"ℹ {r['name']}: stillNeeded predicate reports nixpkgs fixed this")
-                    + " — the compat overlay can likely be deleted"
+                    cyan(L(f"ℹ {r['name']}: stillNeeded predicate reports nixpkgs fixed this",
+                           f"ℹ {r['name']}: stillNeeded の判定では、nixpkgs 側で直っています"))
+                    + L(" — the compat overlay can likely be deleted", "。compat のこの overlay は削除できる見込みです")
                 )
             if r["status"] == "REVIEW":
                 warned = True
                 note = f" [{e['notes']}]" if e.get("notes") else ""
                 print(
                     yellow(
-                        f"ℹ {r['name']}: nixpkgs {e['nixpkgsAttr']} moved "
-                        f"{e['fixedAgainst']} → {r['nixpkgs']} — re-verify whether the compat overlay is still needed"
+                        L(f"ℹ {r['name']}: nixpkgs {e['nixpkgsAttr']} moved "
+                        f"{e['fixedAgainst']} → {r['nixpkgs']} — re-verify whether the compat overlay is still needed",
+                          f"ℹ {r['name']}: nixpkgs の {e['nixpkgsAttr']} が {e['fixedAgainst']} → {r['nixpkgs']} に変わりました。compat のこの overlay がまだ必要かどうかを確かめてください")
                     )
                     + note
                 )
         disabled_outdated = [r["name"] for r in rows if r["status"] == "OUTDATED" and not r["enabled"]]
         if disabled_outdated:
-            print(dim(f"({len(disabled_outdated)} disabled entries are outdated, table only: "
-                      f"{', '.join(disabled_outdated)})"))
+            print(dim(L(f"({len(disabled_outdated)} disabled entries are outdated, table only: "
+                      f"{', '.join(disabled_outdated)})",
+                        f"（無効な {len(disabled_outdated)} 件も古くなっています。表にだけ示します: {', '.join(disabled_outdated)}）")))
         for c in cask_rows:
             if c["status"] == "OUTDATED":
                 warned = True
@@ -1300,34 +1360,38 @@ def cmd_check(args):
                         f"⚠ cask {c['token']}: base {cask_display_version(c['base'])} "
                         f"< live {cask_display_version(c['live_version'])}"
                     )
-                    + f" — `{PROG} sync` で Auto Pin を作るか、"
-                    f"`nix flake lock --update-input {brew_api_input()}` で全体を進める"
+                    + L(f" — create an Auto Pin with `{PROG} sync`, or move every cask forward with `nix flake lock --update-input {brew_api_input()}`",
+                        f" — `{PROG} sync` で Auto Pin を作るか、"
+                    f"`nix flake lock --update-input {brew_api_input()}` で全体を進める")
                 )
             elif c["status"] == "MISMATCH":
                 warned = True
                 print(
                     yellow(
-                        f"⚠ cask {c['token']}: base {cask_display_version(c['base'])} "
-                        f"≠ live {cask_display_version(c['live_version'])} and looks newer"
+                        L(f"⚠ cask {c['token']}: base {cask_display_version(c['base'])} "
+                        f"≠ live {cask_display_version(c['live_version'])} and looks newer",
+                          f"⚠ cask {c['token']}: base {cask_display_version(c['base'])} ≠ live {cask_display_version(c['live_version'])}（base のほうが新しく見えます）")
                     )
-                    + " — brew is authoritative for casks (a rollback, or an unorderable"
-                    " version scheme); re-adopt via `sync` after checking"
+                    + L(" — brew is authoritative for casks (a rollback, or an unorderable"
+                    " version scheme); re-adopt via `sync` after checking",
+                        "。cask は brew の値が正です（取り下げか、大小を比べられない番号の付け方）。確かめてから `sync` で取り込み直してください")
                 )
             elif c["status"] == "UNKNOWN" and c.get("error"):
                 warned = True
                 print(yellow(f"⚠ cask {c['token']}: {c['error']}"))
             elif c["status"] == "ROLLING":
-                print(dim(f"· cask {c['token']}: sha256=no_check — 決定論的にはピン不可(常に最新を取得する cask)"))
+                print(dim(L(f"· cask {c['token']}: sha256=no_check — cannot be pinned reproducibly (this cask always fetches the latest)",
+                            f"· cask {c['token']}: sha256=no_check — 決定論的にはピン不可(常に最新を取得する cask)")))
         for f in drift:
             warned = True
-            print(red(f"⚠ drift: {f}"))
+            print(red(L(f"⚠ drift: {f}", f"⚠ ずれ: {f}")))
         if gate_lines:
             print()
             for line in gate_lines:
                 print(line)
             warned = warned or gate_failing
         if not warned:
-            print(green("✓ all pins up to date, nothing to review, no drift"))
+            print(green(L("✓ all pins up to date, nothing to review, no drift", "✓ ピンはすべて最新です。見直しが必要な項目も、ずれもありません")))
 
     failing = (
         gate_failing
@@ -1351,9 +1415,11 @@ def bump_version(path, entry, new_version):
     text = path.read_text()
     matches = pat.findall(text)
     if not matches:
-        raise RuntimeError(f"{entry['name']}: `{var} = \"...\"` not found in {entry['file']}")
+        raise RuntimeError(L(f"{entry['name']}: `{var} = \"...\"` not found in {entry['file']}",
+                             f"{entry['name']}: {entry['file']} に `{var} = \"...\"` がありません"))
     if len({m[1] for m in matches}) > 1:
-        raise RuntimeError(f"{entry['name']}: multiple different `{var}` values in {entry['file']}")
+        raise RuntimeError(L(f"{entry['name']}: multiple different `{var}` values in {entry['file']}",
+                             f"{entry['name']}: {entry['file']} に異なる `{var}` の値が複数あります"))
     path.write_text(pat.sub(lambda m: m.group(1) + new_version + m.group(3), text))
 
 
@@ -1371,7 +1437,8 @@ def update_release_json_input(entry, args, target_version=None, from_all=False):
     name = entry["name"]
     if not entry.get("update"):
         hint = f" ({entry['notes']})" if entry.get("notes") else ""
-        print(yellow(f"→ {name}: auto-update not supported for this entry{hint}"))
+        print(yellow(L(f"→ {name}: auto-update not supported for this entry{hint}",
+                       f"→ {name}: この項目は自動更新に対応していません{hint}")))
         return True
     current, err = pinned_version(entry)
     if err:
@@ -1382,37 +1449,43 @@ def update_release_json_input(entry, args, target_version=None, from_all=False):
         try:
             latest = upstream_latest(entry)
         except Exception as ex:  # noqa: BLE001
-            print(red(f"✗ {name}: upstream lookup failed: {ex}"))
+            print(red(L(f"✗ {name}: upstream lookup failed: {ex}", f"✗ {name}: 上流のバージョンを調べられませんでした: {ex}")))
             return False
     if latest is None:
-        print(red(f"✗ {name}: no upstream source configured"))
+        print(red(L(f"✗ {name}: no upstream source configured", f"✗ {name}: 上流の情報元（source）が設定されていません")))
         return False
 
     c = compare_versions(current, latest)
     if c == 0 and not args.force:
-        print(green(f"✓ {name}: already at {current}"))
+        print(green(L(f"✓ {name}: already at {current}", f"✓ {name}: すでに {current} です")))
         return True
     if c > 0 and not args.force:
-        print(cyan(f"→ {name}: locked {current} is ahead of upstream tag {latest}; skipping (use --force)"))
+        print(cyan(L(f"→ {name}: locked {current} is ahead of upstream tag {latest}; skipping (use --force)",
+                     f"→ {name}: 固定中の {current} が上流のタグ {latest} より新しいため飛ばします（進めるには --force）")))
         return True
     major = _major_bump(current, latest)
     if major and from_all and not args.major:
-        print(yellow(f"→ {name}: major bump {current} → {latest} — skipped under --all "
-                     f"(run `update {name}` explicitly or pass --major)"))
+        print(yellow(L(f"→ {name}: major bump {current} → {latest} — skipped under --all "
+                     f"(run `update {name}` explicitly or pass --major)",
+                       f"→ {name}: メジャー更新 {current} → {latest} は --all では飛ばします（`update {name}` と名前を指定するか、--major を付けてください）")))
         return True
     if args.dry_run:
-        tag = yellow(" (major bump)") if major else ""
-        print(f"→ {name}: would `nix flake lock --update-input {name}` "
-              f"({current} → {bold(latest)}){tag}")
+        tag = yellow(L(" (major bump)", "（メジャー更新）")) if major else ""
+        print(L(f"→ {name}: would `nix flake lock --update-input {name}` "
+              f"({current} → {bold(latest)}){tag}",
+                f"→ {name}: `nix flake lock --update-input {name}` を実行します（{current} → {bold(latest)}）{tag}"))
         return True
 
-    print(f"→ {name}: `nix flake lock --update-input {name}` ({current} → {bold(latest)})")
+    print(L(f"→ {name}: `nix flake lock --update-input {name}` ({current} → {bold(latest)})",
+            f"→ {name}: `nix flake lock --update-input {name}`（{current} → {bold(latest)}）"))
     if major:
-        print(yellow(f"   note: this is a major version bump ({current} → {latest})"))
+        print(yellow(L(f"   note: this is a major version bump ({current} → {latest})",
+                       f"   注意: メジャーバージョンが変わります（{current} → {latest}）")))
     p = run(["nix", "flake", "lock", "--update-input", name], check=False,
-            waiting=("installing", f"Updating the {name} input"))
+            waiting=("installing", L(f"Updating the {name} input", f"input {name} を更新しています")))
     if p.returncode != 0:
-        print(red(f"✗ {name}: flake lock update failed:\n{p.stderr.strip()[-800:]}"))
+        print(red(L(f"✗ {name}: flake lock update failed:\n{p.stderr.strip()[-800:]}",
+                    f"✗ {name}: flake.lock を更新できませんでした:\n{p.stderr.strip()[-800:]}")))
         return False
 
     # Re-read after lock refresh (the cached store path is the old lock's);
@@ -1420,24 +1493,28 @@ def update_release_json_input(entry, args, target_version=None, from_all=False):
     _flake_input_paths.pop(name, None)
     new_ver, err = pinned_version(entry)
     if err:
-        print(red(f"✗ {name}: lock updated but could not read release.json: {err}"))
+        print(red(L(f"✗ {name}: lock updated but could not read release.json: {err}",
+                    f"✗ {name}: lock は更新しましたが、release.json を読めません: {err}")))
         return False
     if new_ver != latest and not args.force:
-        print(yellow(f"⚠ {name}: lock now at release.json={new_ver}, upstream tag={latest} "
-                     f"(CI may still be bumping release.json on the fork)"))
+        print(yellow(L(f"⚠ {name}: lock now at release.json={new_ver}, upstream tag={latest} "
+                     f"(CI may still be bumping release.json on the fork)",
+                       f"⚠ {name}: 更新後の release.json は {new_ver}、上流のタグは {latest} です（フォーク側の CI がまだ release.json を更新中の可能性があります）")))
     systems = entry["systems"]  # resolved by eval.nix (manifest value or platform default)
     if args.no_build:
-        print(yellow("   build verification skipped (--no-build)"))
+        print(yellow(L("   build verification skipped (--no-build)", "   ビルドでの検証を省きました（--no-build）")))
     elif current_system() not in systems:
-        print(yellow(f"   build not verified: {name} targets {', '.join(systems)}, this host is {current_system()}"))
+        print(yellow(L(f"   build not verified: {name} targets {', '.join(systems)}, this host is {current_system()}",
+                       f"   ビルドでの検証はしていません: {name} の対象は {', '.join(systems)}、このホストは {current_system()} です")))
     else:
-        print(f"   verifying: nix build .#{name} …")
+        print(L(f"   verifying: nix build .#{name} …", f"   検証中: nix build .#{name} …"))
         p = run(["nix", "build", f".#{name}", "--no-link"], check=False,
-                waiting=("compiling", f"Building {name}"))
+                waiting=("compiling", L(f"Building {name}", f"{name} をビルドしています")))
         if p.returncode != 0:
-            print(red(f"✗ {name}: build failed:\n{p.stderr.strip()[-1500:]}"))
+            print(red(L(f"✗ {name}: build failed:\n{p.stderr.strip()[-1500:]}",
+                        f"✗ {name}: ビルドに失敗しました:\n{p.stderr.strip()[-1500:]}")))
             return False
-        print(green(f"✓ {name}: {current} → {new_ver} (build OK)"))
+        print(green(L(f"✓ {name}: {current} → {new_ver} (build OK)", f"✓ {name}: {current} → {new_ver}（ビルド成功）")))
         return True
     print(green(f"✓ {name}: {current} → {new_ver}"))
     return True
@@ -1458,7 +1535,8 @@ def update_entry(entry, args, target_version=None, from_all=False):
 
     if not is_pin(entry) or not entry.get("update"):
         hint = f" ({entry['notes']})" if entry.get("notes") else ""
-        print(yellow(f"→ {name}: auto-update not supported for this entry{hint}"))
+        print(yellow(L(f"→ {name}: auto-update not supported for this entry{hint}",
+                       f"→ {name}: この項目は自動更新に対応していません{hint}")))
         return True
     current, err = pinned_version(entry)
     if err:
@@ -1469,32 +1547,38 @@ def update_entry(entry, args, target_version=None, from_all=False):
         try:
             latest = upstream_latest(entry)
         except Exception as ex:  # noqa: BLE001
-            print(red(f"✗ {name}: upstream lookup failed: {ex}"))
+            print(red(L(f"✗ {name}: upstream lookup failed: {ex}", f"✗ {name}: 上流のバージョンを調べられませんでした: {ex}")))
             return False
     if latest is None:
-        print(red(f"✗ {name}: no upstream source configured; pass an explicit {name}=<version>"))
+        print(red(L(f"✗ {name}: no upstream source configured; pass an explicit {name}=<version>",
+                    f"✗ {name}: 上流の情報元（source）が設定されていません。{name}=<バージョン> と直接指定してください")))
         return False
 
     c = compare_versions(current, latest)
     if c == 0 and not args.force:
-        print(green(f"✓ {name}: already at {current}"))
+        print(green(L(f"✓ {name}: already at {current}", f"✓ {name}: すでに {current} です")))
         return True
     if c > 0 and not args.force:
-        print(cyan(f"→ {name}: pinned {current} is ahead of upstream {latest}; skipping (use --force)"))
+        print(cyan(L(f"→ {name}: pinned {current} is ahead of upstream {latest}; skipping (use --force)",
+                     f"→ {name}: ピン {current} が上流の {latest} より新しいため飛ばします（進めるには --force）")))
         return True
     major = _major_bump(current, latest)
     if major and from_all and not args.major:
-        print(yellow(f"→ {name}: major bump {current} → {latest} — skipped under --all "
-                     f"(run `update {name}` explicitly or pass --major)"))
+        print(yellow(L(f"→ {name}: major bump {current} → {latest} — skipped under --all "
+                     f"(run `update {name}` explicitly or pass --major)",
+                       f"→ {name}: メジャー更新 {current} → {latest} は --all では飛ばします（`update {name}` と名前を指定するか、--major を付けてください）")))
         return True
     if args.dry_run:
-        tag = yellow(" (major bump)") if major else ""
-        print(f"→ {name}: would update {current} → {bold(latest)} in {entry['file']}{tag}")
+        tag = yellow(L(" (major bump)", "（メジャー更新）")) if major else ""
+        print(L(f"→ {name}: would update {current} → {bold(latest)} in {entry['file']}{tag}",
+                f"→ {name}: {entry['file']} の {current} を {bold(latest)} に更新します{tag}"))
         return True
 
-    print(f"→ {name}: updating {current} → {bold(latest)} in {entry['file']}")
+    print(L(f"→ {name}: updating {current} → {bold(latest)} in {entry['file']}",
+            f"→ {name}: {entry['file']} の {current} を {bold(latest)} に更新しています"))
     if major:
-        print(yellow(f"   note: this is a major version bump ({current} → {latest})"))
+        print(yellow(L(f"   note: this is a major version bump ({current} → {latest})",
+                       f"   注意: メジャーバージョンが変わります（{current} → {latest}）")))
     systems = entry["systems"]  # resolved by eval.nix (manifest value or platform default)
     # Whether a `nix build` will re-check the hashes we are about to write.
     will_verify = not args.no_build and current_system() in systems
@@ -1504,44 +1588,53 @@ def update_entry(entry, args, target_version=None, from_all=False):
         for system in systems:
             pre[system] = eval_src(entry, system)
             if not pre[system].get("hash"):
-                raise RuntimeError(f"could not evaluate current src hash for {system}")
+                raise RuntimeError(L(f"could not evaluate current src hash for {system}",
+                                     f"{system} の現在の src のハッシュを評価できませんでした"))
         bump_version(path, entry, latest)
         for system in systems:
             post = eval_src(entry, system)
-            print(f"   [{system}] prefetching {post['urls'][0] if post['urls'] else post.get('rev')}")
+            print(L(f"   [{system}] prefetching {post['urls'][0] if post['urls'] else post.get('rev')}",
+                    f"   [{system}] {post['urls'][0] if post['urls'] else post.get('rev')} を取得しています"))
             new_hash = prefetch(entry, post, verified=will_verify)
             old_hash = pre[system]["hash"]
             text = path.read_text()
             if old_hash not in text:
-                raise RuntimeError(f"old hash {old_hash} not found in {entry['file']}")
+                raise RuntimeError(L(f"old hash {old_hash} not found in {entry['file']}",
+                                     f"{entry['file']} に元のハッシュ {old_hash} がありません"))
             path.write_text(text.replace(old_hash, new_hash))
             if old_hash == new_hash:
-                print(yellow(f"   [{system}] hash unchanged — upstream artifact may be identical"))
+                print(yellow(L(f"   [{system}] hash unchanged — upstream artifact may be identical",
+                               f"   [{system}] ハッシュが変わっていません。上流の配布物が同じ可能性があります")))
             else:
-                print(f"   [{system}] hash: {old_hash[:24]}… → {new_hash[:24]}…")
+                print(L(f"   [{system}] hash: {old_hash[:24]}… → {new_hash[:24]}…",
+                        f"   [{system}] ハッシュ: {old_hash[:24]}… → {new_hash[:24]}…"))
 
         if args.no_build:
-            print(yellow("   build verification skipped (--no-build)"))
+            print(yellow(L("   build verification skipped (--no-build)", "   ビルドでの検証を省きました（--no-build）")))
         elif current_system() not in systems:
-            print(yellow(f"   build not verified: {name} targets {', '.join(systems)}, this host is {current_system()}"))
+            print(yellow(L(f"   build not verified: {name} targets {', '.join(systems)}, this host is {current_system()}",
+                           f"   ビルドでの検証はしていません: {name} の対象は {', '.join(systems)}、このホストは {current_system()} です")))
         else:
-            print(f"   verifying: nix build ({current_system()}) …")
+            print(L(f"   verifying: nix build ({current_system()}) …", f"   検証中: nix build（{current_system()}）…"))
             p = build_entry_drv(entry, current_system())
             if p.returncode != 0:
                 log = Path(tempfile.gettempdir()) / f"nix-pins-{name}-build.log"
                 log.write_text(p.stderr)
-                raise BuildFailure(f"build failed — full log: {log}\n" + p.stderr.strip()[-1500:])
-        print(green(f"✓ {name}: {current} → {latest} updated{'' if args.no_build else ' (build OK)' if current_system() in systems else ''}"))
+                raise BuildFailure(L(f"build failed — full log: {log}\n", f"ビルドに失敗しました。ログの全文: {log}\n") + p.stderr.strip()[-1500:])
+        print(green(L(f"✓ {name}: {current} → {latest} updated{'' if args.no_build else ' (build OK)' if current_system() in systems else ''}",
+                      f"✓ {name}: {current} → {latest} に更新しました{'' if args.no_build else '（ビルド成功）' if current_system() in systems else ''}")))
         return True
     except Exception as ex:  # noqa: BLE001
         attempted = path.read_text()
         is_build = isinstance(ex, BuildFailure)
         if is_build:
-            print(red(f"✗ {name}: version/hash were updated but the build failed — "
-                      "the derivation likely needs phase changes (installPhase/sourceRoot/etc.)"))
+            print(red(L(f"✗ {name}: version/hash were updated but the build failed — "
+                      "the derivation likely needs phase changes (installPhase/sourceRoot/etc.)",
+                        f"✗ {name}: バージョンとハッシュは更新しましたが、ビルドに失敗しました。フェーズ（installPhase や sourceRoot など）の変更が必要な見込みです")))
         print(red(f"✗ {name}: {ex}"))
         if args.keep_on_failure:
-            print(yellow(f"   edits kept in {entry['file']} (--keep-on-failure); revert with: git checkout -- {entry['file']}"))
+            print(yellow(L(f"   edits kept in {entry['file']} (--keep-on-failure); revert with: git checkout -- {entry['file']}",
+                           f"   {entry['file']} の変更を残しました（--keep-on-failure）。戻すには: git checkout -- {entry['file']}")))
         else:
             path.write_text(original)
             if attempted != original:
@@ -1549,17 +1642,17 @@ def update_entry(entry, args, target_version=None, from_all=False):
                     difflib.unified_diff(
                         original.splitlines(True),
                         attempted.splitlines(True),
-                        fromfile=f"{entry['file']} (current)",
-                        tofile=f"{entry['file']} (attempted, reverted)",
+                        fromfile=L(f"{entry['file']} (current)", f"{entry['file']}（現在）"),
+                        tofile=L(f"{entry['file']} (attempted, reverted)", f"{entry['file']}（試した変更、取り消し済み）"),
                     )
                 )
                 print(dim(diff.rstrip()))
                 hint = (
-                    "reapply the diff above and fix the phases manually"
+                    L("reapply the diff above and fix the phases manually", "上の差分を当て直し、フェーズを手で直してください")
                     if is_build
-                    else "file left untouched"
+                    else L("file left untouched", "ファイルは変わっていません")
                 )
-                print(yellow(f"   {entry['file']} reverted; {hint}"))
+                print(yellow(L(f"   {entry['file']} reverted; {hint}", f"   {entry['file']} を元に戻しました。{hint}")))
         return False
 
 
@@ -1580,11 +1673,12 @@ def cmd_update(args):
     for spec in args.names:
         name, _, ver = spec.partition("=")
         if name not in by_name:
-            print(red(f"✗ unknown entry: {name} (see `{PROG} list`)"))
+            print(red(L(f"✗ unknown entry: {name} (see `{PROG} list`)", f"✗ 知らない項目です: {name}（一覧は `{PROG} list`）")))
             return EXIT_ERROR
         targets.append((by_name[name], ver or None, False))
     if not targets:
-        print(f"nothing to update — pass entry names or --all (see `{PROG} list`)")
+        print(L(f"nothing to update — pass entry names or --all (see `{PROG} list`)",
+                f"更新するものがありません。項目名か --all を指定してください（一覧は `{PROG} list`）"))
         return EXIT_OK
     if not args.dry_run and not require_clean_tree(args):
         return EXIT_ERROR
@@ -1592,17 +1686,18 @@ def cmd_update(args):
     for entry, ver, from_all in targets:
         ok = update_entry(entry, args, ver, from_all) and ok
     if not args.dry_run:
-        print(dim("\nreview with `git diff`, then apply via darwin-rebuild/nixos-rebuild switch"))
+        print(dim(L("\nreview with `git diff`, then apply via darwin-rebuild/nixos-rebuild switch",
+                    "\n`git diff` で確かめてから、darwin-rebuild / nixos-rebuild switch で反映してください")))
     return EXIT_OK if ok else EXIT_ACTION
 
 
 def cmd_list(_args):
     entries = load_entries()
     for e in entries:
-        auto = "auto" if (is_pin(e) and e.get("update")) else "manual"
-        state = "on " if is_enabled(e) else "off"
-        line = f"{e['name']:<28} {purpose_label(e):<10} {state} {auto:<7} {e['file']}"
-        print(line if state == "on " else dim(line))
+        auto = L("auto", "自動") if (is_pin(e) and e.get("update")) else L("manual", "手動")
+        state = L("on ", "有効") if is_enabled(e) else L("off", "無効")
+        line = f"{e['name']:<28} {purpose_label(e):<10} {state} {pad(auto, 7)} {e['file']}"
+        print(line if is_enabled(e) else dim(line))
         if e.get("notes"):
             print(dim(f"{'':28} {e['notes']}"))
     return EXIT_OK
@@ -1621,7 +1716,8 @@ def write_auto_pin(token, live, *, enabled=True, adopted=None, base_at_adoption=
     sha = live.get("sha256")
     if not sha or sha == "no_check":
         raise RuntimeError(
-            "sha256 is no_check — brew does not verify this artifact, so it cannot be pinned"
+            L("sha256 is no_check — brew does not verify this artifact, so it cannot be pinned",
+              "sha256 が no_check です。brew がこの配布物を検証しないため、ピンにできません")
         )
     data = {
         "schema": AUTO_SCHEMA,
@@ -1651,9 +1747,11 @@ def stage(path):
     rel = path.relative_to(REPO).as_posix()
     p = run(["git", "add", "--", str(path)], check=False)
     if p.returncode == 0:
-        print(dim(f"   staged {rel} — a git+file flake only sees tracked files"))
+        print(dim(L(f"   staged {rel} — a git+file flake only sees tracked files",
+                    f"   {rel} をステージしました（git+file の flake は追跡中のファイルしか見ないため）")))
     else:
-        print(yellow(f"   `git add {rel}` failed; darwin-rebuild will not see this pin"))
+        print(yellow(L(f"   `git add {rel}` failed; darwin-rebuild will not see this pin",
+                       f"   `git add {rel}` に失敗しました。darwin-rebuild はこのピンを読めません")))
 
 
 def build_cask(token):
@@ -1662,7 +1760,7 @@ def build_cask(token):
         ["nix", "build", "--no-link",
          f".#{flake_attr('nix-pins', 'casks', token)}"],
         check=False,
-        waiting=("compiling", f"Building brewCasks.{token}"),
+        waiting=("compiling", L(f"Building brewCasks.{token}", f"brewCasks.{token} をビルドしています")),
     )
 
 
@@ -1672,36 +1770,40 @@ def adopt_cask(token, live, base, args):
     live_disp = cask_display_version(live["version"])
     base_disp = cask_display_version(base) if base else "?"
     if args.dry_run:
-        print(f"→ {token}: would adopt {base_disp} → {bold(live_disp)} ({rel})")
+        print(L(f"→ {token}: would adopt {base_disp} → {bold(live_disp)} ({rel})",
+                f"→ {token}: {base_disp} → {bold(live_disp)} の Auto Pin を作ります（{rel}）"))
         return True
     if auto_pin_path(token).exists():
-        print(red(f"✗ {token}: {rel} already exists — use `update {token}` instead"))
+        print(red(L(f"✗ {token}: {rel} already exists — use `update {token}` instead",
+                    f"✗ {token}: {rel} はすでにあります。`update {token}` を使ってください")))
         return False
-    print(f"→ {token}: adopting {base_disp} → {bold(live_disp)} ({rel})")
+    print(L(f"→ {token}: adopting {base_disp} → {bold(live_disp)} ({rel})",
+            f"→ {token}: {base_disp} → {bold(live_disp)} の Auto Pin を作っています（{rel}）"))
     path = None
     try:
         path = write_auto_pin(token, live, enabled=True, base_at_adoption=base_disp if base else None)
         stage(path)
         if args.no_build:
-            print(yellow("   build verification skipped (--no-build)"))
+            print(yellow(L("   build verification skipped (--no-build)", "   ビルドでの検証を省きました（--no-build）")))
         else:
-            print(f"   verifying: nix build brewCasks.{token} …")
+            print(L(f"   verifying: nix build brewCasks.{token} …", f"   検証中: nix build brewCasks.{token} …"))
             pr = build_cask(token)
             if pr.returncode != 0:
                 log = Path(tempfile.gettempdir()) / f"nix-pins-adopt-{token}-build.log"
                 log.write_text(pr.stderr)
-                raise BuildFailure(f"build failed — full log: {log}\n" + pr.stderr.strip()[-1500:])
-        print(green(f"✓ {token}: Auto Pin {live_disp} created" + ("" if args.no_build else " (build OK)")))
+                raise BuildFailure(L(f"build failed — full log: {log}\n", f"ビルドに失敗しました。ログの全文: {log}\n") + pr.stderr.strip()[-1500:])
+        print(green(L(f"✓ {token}: Auto Pin {live_disp} created", f"✓ {token}: Auto Pin {live_disp} を作りました") + ("" if args.no_build else L(" (build OK)",
+                                                                                               "（ビルド成功）"))))
         return True
     except Exception as ex:  # noqa: BLE001
         print(red(f"✗ {token}: {ex}"))
         if args.keep_on_failure and path is not None:
-            print(yellow(f"   kept {rel} (--keep-on-failure)"))
+            print(yellow(L(f"   kept {rel} (--keep-on-failure)", f"   {rel} を残しました（--keep-on-failure）")))
             return False
         if path is not None and path.exists():
             path.unlink()
             run(["git", "rm", "-q", "--cached", "-f", "--", str(path)], check=False)
-            print(yellow(f"   rolled back: {rel} deleted and unstaged"))
+            print(yellow(L(f"   rolled back: {rel} deleted and unstaged", f"   元に戻しました: {rel} を削除し、ステージからも外しました")))
         return False
 
 
@@ -1711,7 +1813,7 @@ def readopt_entry(entry, args, target_version=None, from_all=False):
     token = auto_cask_token(entry)
     path = REPO / entry["file"]
     if not token:
-        print(red(f"✗ {name}: Auto Pin without a brew-cask token"))
+        print(red(L(f"✗ {name}: Auto Pin without a brew-cask token", f"✗ {name}: Auto Pin に brew-cask の token がありません")))
         return False
     current, err = pinned_version(entry)
     if err:
@@ -1720,36 +1822,42 @@ def readopt_entry(entry, args, target_version=None, from_all=False):
     try:
         live = live_cask(token)
     except Exception as ex:  # noqa: BLE001
-        print(red(f"✗ {name}: live API lookup failed: {ex}"))
+        print(red(L(f"✗ {name}: live API lookup failed: {ex}", f"✗ {name}: 最新の API を調べられませんでした: {ex}")))
         return False
     latest = cask_display_version(live["version"])
     if target_version and target_version != latest:
-        print(red(f"✗ {name}: an Auto Pin can only be regenerated at the live version "
+        print(red(L(f"✗ {name}: an Auto Pin can only be regenerated at the live version "
                   f"({latest}) — to hold a different one, move it to a hand-written "
-                  "overlay"))
+                  "overlay",
+                    f"✗ {name}: Auto Pin は最新のバージョン（{latest}）でしか作り直せません。別のバージョンに固定するには、手書きの overlay に移してください")))
         return False
     c = compare_versions(current, latest)
     if c == 0 and not args.force:
-        print(green(f"✓ {name}: already at {current}"))
+        print(green(L(f"✓ {name}: already at {current}", f"✓ {name}: すでに {current} です")))
         return True
     if c > 0 and not args.force:
         # Not silently "fine": brew is authoritative for casks, so a pin that
         # looks newer means a rollback or an unorderable version scheme.
-        print(yellow(f"⚠ {name}: pinned {current} does not match live {latest} and looks newer; "
-                     "skipping — re-run with --force to take the live version"))
+        print(yellow(L(f"⚠ {name}: pinned {current} does not match live {latest} and looks newer; "
+                     "skipping — re-run with --force to take the live version",
+                       f"⚠ {name}: ピン {current} が最新の {latest} と一致せず、ピンのほうが新しく見えるため飛ばします。最新に合わせるには --force を付けてください")))
         return True
     major = _major_bump(current, latest)
     if major and from_all and not args.major:
-        print(yellow(f"→ {name}: major bump {current} → {latest} — skipped under --all "
-                     f"(run `update {name}` explicitly or pass --major)"))
+        print(yellow(L(f"→ {name}: major bump {current} → {latest} — skipped under --all "
+                     f"(run `update {name}` explicitly or pass --major)",
+                       f"→ {name}: メジャー更新 {current} → {latest} は --all では飛ばします（`update {name}` と名前を指定するか、--major を付けてください）")))
         return True
     if args.dry_run:
-        tag = yellow(" (major bump)") if major else ""
-        print(f"→ {name}: would re-adopt {current} → {bold(latest)} in {entry['file']}{tag}")
+        tag = yellow(L(" (major bump)", "（メジャー更新）")) if major else ""
+        print(L(f"→ {name}: would re-adopt {current} → {bold(latest)} in {entry['file']}{tag}",
+                f"→ {name}: {entry['file']} を {current} → {bold(latest)} で作り直します{tag}"))
         return True
-    print(f"→ {name}: re-adopting {current} → {bold(latest)} in {entry['file']}")
+    print(L(f"→ {name}: re-adopting {current} → {bold(latest)} in {entry['file']}",
+            f"→ {name}: {entry['file']} を {current} → {bold(latest)} で作り直しています"))
     if major:
-        print(yellow(f"   note: this is a major version bump ({current} → {latest})"))
+        print(yellow(L(f"   note: this is a major version bump ({current} → {latest})",
+                       f"   注意: メジャーバージョンが変わります（{current} → {latest}）")))
     original = path.read_text()
     try:
         # Provenance from the first adoption is carried over, so the pin's age
@@ -1763,23 +1871,25 @@ def readopt_entry(entry, args, target_version=None, from_all=False):
         )
         stage(path)
         if args.no_build:
-            print(yellow("   build verification skipped (--no-build)"))
+            print(yellow(L("   build verification skipped (--no-build)", "   ビルドでの検証を省きました（--no-build）")))
         else:
-            print(f"   verifying: nix build brewCasks.{token} …")
+            print(L(f"   verifying: nix build brewCasks.{token} …", f"   検証中: nix build brewCasks.{token} …"))
             pr = build_cask(token)
             if pr.returncode != 0:
                 log = Path(tempfile.gettempdir()) / f"nix-pins-{name}-build.log"
                 log.write_text(pr.stderr)
-                raise BuildFailure(f"build failed — full log: {log}\n" + pr.stderr.strip()[-1500:])
-        print(green(f"✓ {name}: {current} → {latest} updated" + ("" if args.no_build else " (build OK)")))
+                raise BuildFailure(L(f"build failed — full log: {log}\n", f"ビルドに失敗しました。ログの全文: {log}\n") + pr.stderr.strip()[-1500:])
+        print(green(L(f"✓ {name}: {current} → {latest} updated", f"✓ {name}: {current} → {latest} に更新しました") + ("" if args.no_build else L(" (build OK)",
+                                                                                                "（ビルド成功）"))))
         return True
     except Exception as ex:  # noqa: BLE001
         print(red(f"✗ {name}: {ex}"))
         if args.keep_on_failure:
-            print(yellow(f"   edits kept in {entry['file']} (--keep-on-failure)"))
+            print(yellow(L(f"   edits kept in {entry['file']} (--keep-on-failure)",
+                           f"   {entry['file']} の変更を残しました（--keep-on-failure）")))
         else:
             path.write_text(original)
-            print(yellow(f"   {entry['file']} reverted"))
+            print(yellow(L(f"   {entry['file']} reverted", f"   {entry['file']} を元に戻しました")))
         return False
 
 
@@ -1798,25 +1908,31 @@ def set_manifest_enable(entry, enable):
     text = manifest.read_text()
     anchor = re.search(r'name = "' + re.escape(name) + r'";', text)
     if not anchor:
-        print(red(f"✗ {name}: entry not found in {layout()['manifest']}"))
+        print(red(L(f"✗ {name}: entry not found in {layout()['manifest']}",
+                    f"✗ {name}: {layout()['manifest']} に項目がありません")))
         return False
     nxt = re.compile(r'name = "').search(text, anchor.end())
     end = nxt.start() if nxt else len(text)
     seg = text[anchor.end():end]
     m = re.search(r"(\benable\s*=\s*)(true|false)(\s*;)", seg)
     if not m:
-        print(red(f"✗ {name}: no `enable` field found in its {layout()['manifest']} block"))
+        print(red(L(f"✗ {name}: no `enable` field found in its {layout()['manifest']} block",
+                    f"✗ {name}: {layout()['manifest']} の項目に `enable` がありません")))
         return False
     if (m.group(2) == "true") == enable:
-        print(cyan(f"→ {name}: already {'enabled' if enable else 'disabled'}"))
+        print(cyan(L(f"→ {name}: already {'enabled' if enable else 'disabled'}",
+                     f"→ {name}: すでに{'有効' if enable else '無効'}です")))
         return True
     new_seg = seg[: m.start()] + m.group(1) + ("true" if enable else "false") + m.group(3) + seg[m.end():]
     manifest.write_text(text[: anchor.end()] + new_seg + text[end:])
     if entry["kind"] == "overlay":
-        mech = f"flake.nix now {'applies' if enable else 'stops applying'} the overlay"
+        mech = L(f"flake.nix now {'applies' if enable else 'stops applying'} the overlay",
+                 f"flake.nix は今後この overlay を{'適用します' if enable else '適用しません'}")
     else:
-        mech = "declared intent for the dashboard; the consuming module is untouched"
-    print(green(f"✓ {name}: {'enabled' if enable else 'disabled'} (`enable` in {layout()['manifest']} — {mech})"))
+        mech = L("declared intent for the dashboard; the consuming module is untouched",
+                 "一覧に示す方針だけが変わり、使う側のモジュールは変わりません")
+    print(green(L(f"✓ {name}: {'enabled' if enable else 'disabled'} (`enable` in {layout()['manifest']} — {mech})",
+                  f"✓ {name}: {'有効' if enable else '無効'}にしました（{layout()['manifest']} の `enable`。{mech}）")))
     return True
 
 
@@ -1828,11 +1944,13 @@ def toggle_entry(entry, enable):
         path = REPO / entry["file"]
         data = dict(entry["_auto"])
         if bool(data["enabled"]) == enable:
-            print(cyan(f"→ {name}: already {'enabled' if enable else 'disabled'}"))
+            print(cyan(L(f"→ {name}: already {'enabled' if enable else 'disabled'}",
+                         f"→ {name}: すでに{'有効' if enable else '無効'}です")))
             return True
         data["enabled"] = enable
         write_auto_pin_data(path, data)
-        print(green(f"✓ {name}: {'enabled' if enable else 'disabled'} (`enabled` in {entry['file']})"))
+        print(green(L(f"✓ {name}: {'enabled' if enable else 'disabled'} (`enabled` in {entry['file']})",
+                      f"✓ {name}: {'有効' if enable else '無効'}にしました（{entry['file']} の `enabled`）")))
         return True
     return set_manifest_enable(entry, enable)
 
@@ -1841,13 +1959,15 @@ def cmd_toggle(args, enable):
     entries = load_entries()
     by_name = {e["name"]: e for e in entries}
     if args.name not in by_name:
-        print(red(f"✗ unknown entry: {args.name} (see `{PROG} list`)"))
+        print(red(L(f"✗ unknown entry: {args.name} (see `{PROG} list`)",
+                    f"✗ 知らない項目です: {args.name}（一覧は `{PROG} list`）")))
         return EXIT_ERROR
     if not require_clean_tree(args):
         return EXIT_ERROR
     ok = toggle_entry(by_name[args.name], enable)
     if ok:
-        print(dim("反映は darwin-rebuild / nixos-rebuild switch"))
+        print(dim(L("apply it with darwin-rebuild / nixos-rebuild switch",
+                    "反映は darwin-rebuild / nixos-rebuild switch")))
     return EXIT_OK if ok else EXIT_ACTION
 
 
@@ -1869,7 +1989,7 @@ def parse_selection(sel, actions, allow_major):
         if not part:
             continue
         if not part.isdigit() or not (1 <= int(part) <= len(actions)):
-            raise ValueError(f"不正な選択: {part}")
+            raise ValueError(L(f"invalid selection: {part}", f"不正な選択: {part}"))
         i = int(part) - 1
         if i not in idxs:
             idxs.append(i)
@@ -1880,7 +2000,7 @@ def cmd_sync(args):
     args.force = False  # update_entry と引数を共有するための既定値
     entries = load_entries()
     by_name = {e["name"]: e for e in entries}
-    print(dim("上流と base を照会中…"))
+    print(dim(L("looking up upstream and base versions …", "上流と base を照会中…")))
     rows = build_rows(entries)
     cask_rows = build_cask_rows(entries)
 
@@ -1892,20 +2012,22 @@ def cmd_sync(args):
             # A MISMATCH is offered too — brew is authoritative for casks — but
             # it is flagged, and never swept up by "all".
             major = _major_bump(base_v, live_v) or c["status"] == "MISMATCH"
-            note = " (mismatch: base looks newer)" if c["status"] == "MISMATCH" else ""
+            note = L(" (mismatch: base looks newer)", "（不一致: base のほうが新しく見えます）") if c["status"] == "MISMATCH" else ""
             actions.append(
                 {
                     "kind": "adopt",
                     "name": c["token"],
                     "major": major,
                     "cask": c,
-                    "label": f"[adopt]   brewCasks.{c['token']}: {base_v} → {live_v} の Auto Pin を新規作成"
-                    + (" (major)" if _major_bump(base_v, live_v) else "")
+                    "label": L(f"[adopt]   brewCasks.{c['token']}: {base_v} → {live_v}, create an Auto Pin",
+                               f"[adopt]   brewCasks.{c['token']}: {base_v} → {live_v} の Auto Pin を新規作成")
+                    + (L(" (major)", "（メジャー更新）") if _major_bump(base_v, live_v) else "")
                     + note,
                 }
             )
         elif c["status"] == "ROLLING":
-            print(dim(f"· {c['token']}: sha256=no_check — 決定論的にピン不可のためスキップ"))
+            print(dim(L(f"· {c['token']}: sha256=no_check — cannot be pinned reproducibly, skipped",
+                        f"· {c['token']}: sha256=no_check — 決定論的にピン不可のためスキップ")))
     for r in rows:
         e = r["entry"]
         if r["status"].startswith("OUTDATED") and r["enabled"] and is_pin(e) and e.get("update"):
@@ -1916,7 +2038,7 @@ def cmd_sync(args):
                     "name": r["name"],
                     "major": major,
                     "label": f"[update]  {r['name']}: {r['pinned']} → {r['latest']}"
-                    + (" (major)" if major else ""),
+                    + (L(" (major)", "（メジャー更新）") if major else ""),
                 }
             )
     for r in rows:
@@ -1929,7 +2051,8 @@ def cmd_sync(args):
                     "kind": "disable",
                     "name": r["name"],
                     "major": False,
-                    "label": f"[disable] {r['name']}: base({r['nixpkgs']})が追いついた — Auto Pin を無効化",
+                    "label": L(f"[disable] {r['name']}: base ({r['nixpkgs']}) has caught up, disable the Auto Pin",
+                               f"[disable] {r['name']}: base({r['nixpkgs']})が追いついた — Auto Pin を無効化"),
                 }
             )
         elif r["status"] == "FIXED-UPSTREAM" and e["kind"] == "overlay" and not is_auto_entry(e):
@@ -1938,7 +2061,8 @@ def cmd_sync(args):
                     "kind": "disable",
                     "name": r["name"],
                     "major": False,
-                    "label": f"[disable] {r['name']}: nixpkgs 側で解消 — manifest の enable を false に",
+                    "label": L(f"[disable] {r['name']}: fixed in nixpkgs, set `enable = false` in the manifest",
+                               f"[disable] {r['name']}: nixpkgs 側で解消 — manifest の enable を false に"),
                 }
             )
     if any(a["kind"] == "adopt" for a in actions):
@@ -1951,25 +2075,28 @@ def cmd_sync(args):
                 "kind": "input",
                 "name": brew_api_input(),
                 "major": False,
-                "label": f"[input]   {brew_api_input()} input({age})を最新スナップショットへ — 全 cask が一斉に動く(個別ピンの代替)",
+                "label": L(f"[input]   update the {brew_api_input()} input ({age}) to the latest snapshot: moves every cask at once, instead of single pins",
+                           f"[input]   {brew_api_input()} input({age})を最新スナップショットへ — 全 cask が一斉に動く(個別ピンの代替)"),
             }
         )
 
     if not actions:
-        print(green("✓ adopt / update / disable の候補なし"))
+        print(green(L("✓ nothing to adopt, update or disable", "✓ adopt / update / disable の候補なし")))
         return EXIT_OK
     print()
-    print(bold("実行候補(警告 → 選択 → 実行):"))
+    print(bold(L("Actions (warnings → selection → run):", "実行候補(警告 → 選択 → 実行):")))
     for i, a in enumerate(actions, 1):
         print(f"  {i:>2}. {a['label']}")
-    print(dim('  選択: 番号(スペース/カンマ区切り)/ "all"(major と [input] は除く)/ "none"'))
+    print(dim(L('  select: numbers separated by spaces or commas / "all" (without major bumps and [input]) / "none"',
+                '  選択: 番号(スペース/カンマ区切り)/ "all"(major と [input] は除く)/ "none"')))
     if args.dry_run:
-        print(dim("(--dry-run: 選択・実行なし)"))
+        print(dim(L("(--dry-run: nothing selected, nothing run)", "(--dry-run: 選択・実行なし)")))
         return EXIT_ACTION
     sel = args.select
     if sel is None:
         if not sys.stdin.isatty():
-            print(red("✗ 非対話環境では --select を指定すること(例: --select all / --select '1 3')"))
+            print(red(L("✗ not a terminal: pass --select (for example --select all, or --select '1 3')",
+                        "✗ 非対話環境では --select を指定すること(例: --select all / --select '1 3')")))
             return EXIT_ERROR
         try:
             sel = input("> ")
@@ -1981,7 +2108,7 @@ def cmd_sync(args):
         print(red(f"✗ {ex}"))
         return EXIT_ERROR
     if not chosen:
-        print("何も選択されなかった — 終了")
+        print(L("nothing selected, done", "何も選択されなかった — 終了"))
         return EXIT_OK
     if not require_clean_tree(args):
         return EXIT_ERROR
@@ -1996,80 +2123,103 @@ def cmd_sync(args):
         elif a["kind"] == "disable":
             ok = toggle_entry(by_name[a["name"]], enable=False) and ok
         elif a["kind"] == "input":
-            print("→ brew-api input を更新中…")
+            print(L("→ updating the brew-api input …", "→ brew-api input を更新中…"))
             pr = run(["nix", "flake", "lock", "--update-input", brew_api_input()], check=False,
-                     waiting=("installing", "Updating the brew-api input"))
+                     waiting=("installing", L("Updating the brew-api input", "brew-api の input を更新しています")))
             if pr.returncode == 0:
-                print(green("✓ brew-api input updated ")
-                      + dim("(全 cask の base が動いた — check で Auto Pin の DROP? を確認)"))
+                print(green(L("✓ brew-api input updated ", "✓ brew-api の input を更新しました "))
+                      + dim(L("(the base of every cask moved: run check and look for Auto Pins marked DROP?)",
+                              "(全 cask の base が動いた — check で Auto Pin の DROP? を確認)")))
             else:
                 ok = False
-                print(red(f"✗ flake lock failed:\n{pr.stderr.strip()[-800:]}"))
-    print(dim("\nreview with `git diff`, then apply via darwin-rebuild/nixos-rebuild switch"))
+                print(red(L(f"✗ flake lock failed:\n{pr.stderr.strip()[-800:]}",
+                            f"✗ flake.lock を更新できませんでした:\n{pr.stderr.strip()[-800:]}")))
+    print(dim(L("\nreview with `git diff`, then apply via darwin-rebuild/nixos-rebuild switch",
+                "\n`git diff` で確かめてから、darwin-rebuild / nixos-rebuild switch で反映してください")))
     return EXIT_OK if ok else EXIT_ACTION
 
 
 def main():
     global USE_COLOR, LINE_COLOR, ALLOW_CMD
+    argv = sys.argv[1:] or ["check"]
+    lang.choose(argv, "NIX_PINS_LANG")
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    lang.add_option(common)
+    common.add_argument("--no-color", action="store_true", help=L("disable ANSI colors", "色を付けない"))
     common.add_argument("--allow-cmd-sources", action="store_true",
-                        help="permit `source = \"cmd:...\"` entries, which run a shell command")
+                        help=L("permit `source = \"cmd:...\"` entries, which run a shell command",
+                               "シェルコマンドを実行する `source = \"cmd:...\"` の項目を許可する"))
     dirty = argparse.ArgumentParser(add_help=False)
     dirty.add_argument("--allow-dirty", action="store_true",
-                       help="write even when the affected files have uncommitted changes")
-    parser = argparse.ArgumentParser(
+                       help=L("write even when the affected files have uncommitted changes",
+                              "対象のファイルに未コミットの変更があっても書き込む"))
+    parser = lang.Parser(
         prog=PROG,
-        description="dashboard + updater for the overlays, packages and pins a flake maintains on top of nixpkgs",
+        description=L("dashboard + updater for the overlays, packages and pins a flake maintains on top of nixpkgs",
+                      "flake が nixpkgs に上乗せしている overlay・パッケージ・ピンを一覧し、更新するツール"),
         parents=[common],
-        epilog="exit codes: 0 = clean, 1 = work to do, 2 = tool/config error",
+        epilog=L("exit codes: 0 = clean, 1 = work to do, 2 = tool/config error",
+                 "終了コード: 0 = 問題なし、1 = 作業が必要、2 = ツールか設定のエラー"),
     )
     sub = parser.add_subparsers(dest="cmd")
 
     p_check = sub.add_parser("check", parents=[common],
-                             help="show the dashboard and warn on drift (default)")
-    p_check.add_argument("--json", action="store_true", help="machine-readable output")
+                             help=L("show the dashboard and warn on drift (default)", "一覧を表示し、ずれがあれば知らせる（既定）"))
+    p_check.add_argument("--json", action="store_true", help=L("machine-readable output", "機械で読める形式で出力する（文面は常に英語）"))
     p_check.add_argument("--strict", action="store_true",
-                         help="also fail on UNKNOWN/ERROR/REVIEW/FIXED-UPSTREAM")
+                         help=L("also fail on UNKNOWN/ERROR/REVIEW/FIXED-UPSTREAM",
+                                "UNKNOWN / ERROR / REVIEW / FIXED-UPSTREAM も失敗として扱う"))
     p_check.add_argument("--installed", action="store_true",
-                         help="also evaluate each host's package list and show which hosts"
-                              " actually install every entry (slow: full host evals)")
+                         help=L("also evaluate each host's package list and show which hosts"
+                              " actually install every entry (slow: full host evals)",
+                                "各ホストのパッケージ一覧も評価し、どのホストに実際に入っているかを示す（ホスト全体を評価するので時間がかかります）"))
 
     p_update = sub.add_parser("update", parents=[common, dirty],
-                              help="bump version+hash in place, verify build")
+                              help=L("bump version+hash in place, verify build", "バージョンとハッシュをその場で更新し、ビルドして確かめる"))
     p_update.add_argument("names", nargs="*", metavar="NAME[=VERSION]",
-                          help="entries to update (explicit version optional)")
-    p_update.add_argument("--all", action="store_true", help="update all active auto-updatable pins")
-    p_update.add_argument("--dry-run", action="store_true", help="only show what would change")
-    p_update.add_argument("--no-build", action="store_true", help="skip the nix build verification")
+                          help=L("entries to update (explicit version optional)", "更新する項目（バージョンの指定は省略できます）"))
+    p_update.add_argument("--all", action="store_true", help=L("update all active auto-updatable pins",
+                                                               "有効で自動更新できるピンをすべて更新する"))
+    p_update.add_argument("--dry-run", action="store_true", help=L("only show what would change", "何が変わるかだけを表示する"))
+    p_update.add_argument("--no-build", action="store_true", help=L("skip the nix build verification",
+                                                                    "nix build での検証を省く"))
     p_update.add_argument("--keep-on-failure", action="store_true",
-                          help="keep file edits when the verification build fails")
-    p_update.add_argument("--force", action="store_true", help="re-pin even if already up to date")
+                          help=L("keep file edits when the verification build fails", "検証のビルドに失敗しても、ファイルの変更を残す"))
+    p_update.add_argument("--force", action="store_true", help=L("re-pin even if already up to date", "すでに最新でも作り直す"))
     p_update.add_argument("--major", action="store_true",
-                          help="allow major version bumps under --all (explicit names always allow them)")
+                          help=L("allow major version bumps under --all (explicit names always allow them)",
+                                 "--all でもメジャー更新を含める（名前を指定したときは常に含まれます）"))
 
-    sub.add_parser("list", parents=[common], help="list entries (manifest + Auto Pins)")
+    sub.add_parser("list", parents=[common], help=L("list entries (manifest + Auto Pins)",
+                                                    "項目を一覧する（マニフェストと Auto Pin）"))
 
     p_sync = sub.add_parser("sync", parents=[common, dirty],
-                            help="警告 → 選択 → 一括実行(cask の adopt / pin の update / disable / input 更新)")
+                            help=L("warn, pick by number, run the batch (adopt a cask / update a pin / disable / update the input)",
+                                   "警告 → 選択 → 一括実行(cask の adopt / pin の update / disable / input 更新)"))
     p_sync.add_argument("--select", metavar="SEL",
-                        help='非対話選択: "all" / "none" / "1 3 4"(未指定なら対話プロンプト)')
-    p_sync.add_argument("--dry-run", action="store_true", help="候補一覧のみ表示して終了")
-    p_sync.add_argument("--no-build", action="store_true", help="nix build 検証をスキップ")
-    p_sync.add_argument("--major", action="store_true", help='"all" 選択に major bump を含める')
+                        help=L('select without a prompt: "all" / "none" / "1 3 4" (default: ask)',
+                               '非対話選択: "all" / "none" / "1 3 4"(未指定なら対話プロンプト)'))
+    p_sync.add_argument("--dry-run", action="store_true", help=L("only list the actions", "候補一覧のみ表示して終了"))
+    p_sync.add_argument("--no-build", action="store_true", help=L("skip the nix build verification",
+                                                                  "nix build 検証をスキップ"))
+    p_sync.add_argument("--major", action="store_true", help=L('let "all" include major bumps',
+                                                               '"all" 選択に major bump を含める'))
     p_sync.add_argument("--keep-on-failure", action="store_true",
-                        help="検証ビルド失敗時も生成/編集を残す")
+                        help=L("keep the generated or edited files when the verification build fails",
+                               "検証ビルド失敗時も生成/編集を残す"))
 
     p_disable = sub.add_parser("disable", parents=[common, dirty],
-                               help="Entry を無効化(Auto Pin: enabled=false / overlay: flake.nix の行をコメント)")
+                               help=L("turn an entry off (`enabled` of an Auto Pin, `enable` in the manifest for the rest)",
+                                      "項目を無効にする（Auto Pin は `enabled`、ほかはマニフェストの `enable`）"))
     p_disable.add_argument("name")
-    p_enable = sub.add_parser("enable", parents=[common, dirty], help="disable の逆")
+    p_enable = sub.add_parser("enable", parents=[common, dirty], help=L("turn it on again", "disable で無効にした項目を有効に戻す"))
     p_enable.add_argument("name")
 
     nixpkgs_gate.add_parsers(sub, common, dirty)
 
-    argv = sys.argv[1:] or ["check"]
     args = parser.parse_args(argv)
+    if getattr(args, "json", False):
+        lang.LANG = "en"  # errors and drift are part of the JSON, which must not vary
     USE_COLOR = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
     LINE_COLOR = not args.no_color
     ALLOW_CMD = args.allow_cmd_sources

@@ -34,6 +34,8 @@ import time
 from typing import Any, Callable, Iterable, Iterator, List, Optional, TextIO, Tuple
 import unicodedata
 
+from lang import L
+
 DELAY_SECONDS = 0.3
 BAR_WIDTH = 26
 BAR_MIN = 8
@@ -65,6 +67,11 @@ Segment = Tuple[str, str]  # (text, style)
 def width(text: str) -> int:
     """Columns on the terminal: a full-width character takes two."""
     return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def pad(text: str, columns: int) -> str:
+    """``ljust``, by columns on the terminal."""
+    return text + " " * (columns - width(text))
 
 
 def clip(text: str, room: int) -> str:
@@ -338,7 +345,7 @@ class Progress:
         stopped = isinstance(value, KeyboardInterrupt) or (
             isinstance(value, SystemExit) and isinstance(value.code, int) and value.code >= 128)
         if stopped and shown:
-            self._write(self._paint([("✘", RED), (f"  {self.label}  interrupted\n", "")]))
+            self._write(self._paint([("✘", RED), (f"  {self.label}  {L('interrupted', '中断しました')}\n", "")]))
         elif self.keep and self.active:
             mark = ("   ✖", RED) if kind else ("   ✔", GREEN)
             label = clip(self.label, max(_columns(self.stream) - 14, 1))
